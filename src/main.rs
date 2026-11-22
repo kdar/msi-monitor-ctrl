@@ -21,7 +21,7 @@ use nusb::MaybeFuture;
 use rfd::MessageButtons;
 use rfd::MessageDialog;
 use rfd::MessageLevel;
-use tao::event_loop::EventLoop;
+use tao::event_loop::EventLoopBuilder;
 use tracing::Level;
 use tracing::event;
 use tracing::level_filters::LevelFilter;
@@ -173,19 +173,27 @@ fn run() -> Result<(), Box<StdError>> {
     }
   }
 
-  let event_loop = EventLoop::new();
+  let event_loop = EventLoopBuilder::<events::AppEvent>::with_user_event().build();
+  let hotkey_proxy = event_loop.create_proxy();
+  GlobalHotKeyEvent::set_event_handler(Some(move |event| {
+    let _ = hotkey_proxy.send_event(events::AppEvent::Hotkey(event));
+  }));
 
   let lua = Lua::new();
 
   let hotkeys_manager = GlobalHotKeyManager::new()?;
-  let global_hotkey_channel = GlobalHotKeyEvent::receiver();
   let hotplug = Arc::new(Mutex::new(None));
 
-  let (hotplug_tx, hotplug_rx) = crossbeam_channel::unbounded();
+  let hotplug_proxy = event_loop.create_proxy();
   std::thread::spawn(move || {
     let watch = nusb::watch_devices().unwrap();
     for event in futures_lite::stream::block_on(watch) {
-      hotplug_tx.send(event).unwrap();
+      if hotplug_proxy
+        .send_event(events::AppEvent::Hotplug(event))
+        .is_err()
+      {
+        break;
+      }
     }
   });
 
@@ -221,13 +229,7 @@ fn run() -> Result<(), Box<StdError>> {
     lua.load(&args.cmd).exec()?;
   }
 
-  events::run_loop(
-    event_loop,
-    lua,
-    state,
-    hotplug_rx,
-    global_hotkey_channel.clone(),
-  )?;
+  events::run_loop(event_loop, lua, state)?;
   Ok(())
 }
 

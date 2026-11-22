@@ -15,7 +15,6 @@ tao = "0.37.1"
 global-hotkey = "0.8.0"
 nusb = { version = "0.2.3", features = [] }
 futures-lite = "2.6.1"
-crossbeam-channel = "0.5.15"
 rfd = "0.17.2"
 rdev = "0.5.3"
 auto-launch = "0.6.0"

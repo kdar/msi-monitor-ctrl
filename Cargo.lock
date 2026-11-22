@@ -1559,7 +1559,6 @@ version = "0.1.2"
 dependencies = [
  "auto-launch",
  "clap",
- "crossbeam-channel",
  "ddc-macos",
  "device_query",
  "directories",
