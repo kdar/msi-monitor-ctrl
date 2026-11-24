@@ -49,7 +49,6 @@ impl MSIDevice {
     ) else {
       return Err("could not find interrupt-out endpoint".into());
     };
-    configure_endpoint(&mut device_handle, &out_endpoint)?;
 
     let Some(in_endpoint) = find_endpoint(
       &mut device,
@@ -59,7 +58,15 @@ impl MSIDevice {
     ) else {
       return Err("could not find interrupt-in endpoint".into());
     };
-    configure_endpoint(&mut device_handle, &in_endpoint)?;
+
+    configure_endpoint(&mut device_handle, &out_endpoint).map_err(|err| {
+      format!("could not configure interrupt-out endpoint {out_endpoint:?}: {err}")
+    })?;
+    if !in_endpoint.shares_interface_setting(&out_endpoint) {
+      configure_endpoint(&mut device_handle, &in_endpoint).map_err(|err| {
+        format!("could not configure interrupt-in endpoint {in_endpoint:?}: {err}")
+      })?;
+    }
 
     Ok(Self {
       device_handle,
@@ -289,6 +296,12 @@ struct Endpoint {
   // interval: u8,
 }
 
+impl Endpoint {
+  fn shares_interface_setting(&self, other: &Self) -> bool {
+    self.config == other.config && self.iface == other.iface && self.setting == other.setting
+  }
+}
+
 pub fn make_packet(slice: &[u8]) -> [u8; 64] {
   let mut buffer = [0x00; 64];
   let n = std::cmp::min(buffer.len(), slice.len());
@@ -363,3 +376,6 @@ fn find_endpoint<T: UsbContext>(
 
   None
 }
+
+#[cfg(test)]
+mod tests;
