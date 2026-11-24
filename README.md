@@ -3,6 +3,20 @@
 This program allows you to switch KVM and input for MSI monitors without Gaming Intelligence.
 This is useful for switching to Linux or OSX where Gaming Intelligence is not supported.
 
+## Desktop launcher
+
+On macOS or Linux, build and package the release executable from the repository root.
+
+```sh
+cargo build --release --locked
+sh scripts/package-desktop.sh target/release/msi-monitor-ctrl
+```
+
+- **macOS** creates `target/MSI Monitor Ctrl.app` with the app icon. Put your Lua script at `~/Library/Application Support/msi-monitor-ctrl/config.lua`, then open the bundle in Finder. You can move the bundle to Applications.
+- **Linux** installs MSI Monitor Ctrl and its icon in your app menu. Put your Lua script at `${XDG_CONFIG_HOME:-$HOME/.config}/msi-monitor-ctrl/config.lua`, then launch it from the menu. The executable, desktop entry, and icon are installed under `${XDG_DATA_HOME:-$HOME/.local/share}`.
+
+Both launchers use the directory containing `config.lua` as the working directory.
+
 ## Why use nusb and rusb?
 
 I attempted to use nusb but it required to install WinUSB on windows which prevents MSI's "Gaming Intelligence" app from working anymore. I only use nusb for USB hotplug and rusb for actually writing to the monitor.

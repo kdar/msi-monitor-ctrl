@@ -81,6 +81,34 @@ struct Args {
   cwd: Option<String>,
 }
 
+impl Args {
+  fn for_launch() -> Result<Self, Box<StdError>> {
+    if cfg!(target_os = "macos")
+      && std::env::args_os().len() == 1
+      && std::env::current_exe()?
+        .ancestors()
+        .nth(3)
+        .and_then(std::path::Path::extension)
+        .is_some_and(|extension| extension == "app")
+    {
+      let cwd = format!(
+        "{}/Library/Application Support/msi-monitor-ctrl",
+        std::env::var("HOME")?
+      );
+      let config = std::path::Path::new(&cwd).join("config.lua");
+      if !config.is_file() {
+        return Err(format!("Create your Lua configuration at {}", config.display()).into());
+      }
+      return Ok(Self {
+        cmd: "config.lua".into(),
+        console: false,
+        cwd: Some(cwd),
+      });
+    }
+    Ok(Self::try_parse()?)
+  }
+}
+
 impl mlua::UserData for device::MSIDevice {
   // fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
   //   // fields.add_field_method_get("val", |_, this| Ok(this.0));
@@ -160,7 +188,7 @@ fn run() -> Result<(), Box<StdError>> {
 
   // return Ok(());
 
-  let args = Args::try_parse()?;
+  let args = Args::for_launch()?;
 
   if let Some(cwd) = args.cwd {
     std::env::set_current_dir(cwd)?;
