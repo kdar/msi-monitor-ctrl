@@ -1,9 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="6.5 6.5 51 51">
   <title>MSI Monitor Ctrl</title>
-  <rect x="1" y="1" width="62" height="62" rx="15" fill="#1b1b20"/>
-  <g fill="none" stroke="#fff2dc" stroke-width="5" stroke-linecap="round">
-    <rect x="10" y="12" width="44" height="32" rx="5"/>
-    <path d="M32 44v8M23 52h18"/>
+  <defs>
+    <g id="monitor">
+      <rect x="10" y="10" width="44" height="32" rx="5"/>
+      <path d="M32 42v12M23 54h18"/>
+    </g>
+    <path id="arrows" d="M21 21h22m-4-4 4 4-4 4M43 31H21m4-4-4 4 4 4"/>
+  </defs>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <use href="#monitor" stroke="#1b1b20" stroke-width="7"/>
+    <use href="#monitor" stroke="#fff2dc" stroke-width="5"/>
+    <use href="#arrows" stroke="#1b1b20" stroke-width="5.5"/>
+    <use href="#arrows" stroke="#ffac47" stroke-width="3.5"/>
   </g>
-  <path d="M21 23h22m-4-4 4 4-4 4M43 33H21m4-4-4 4 4 4" fill="none" stroke="#ffac47" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
