@@ -1,43 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 256 256">
-  <title>MSI Monitor Ctrl — QD-OLED Signal Switch (Edge-to-Edge)</title>
-  <defs>
-    <linearGradient id="oledGlow" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0EA5E9"/>
-      <stop offset="55%" stop-color="#6366F1"/>
-      <stop offset="100%" stop-color="#EC4899"/>
-    </linearGradient>
-    <linearGradient id="screenDark" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0F2942"/>
-      <stop offset="55%" stop-color="#1E1B4B"/>
-      <stop offset="100%" stop-color="#3B1236"/>
-    </linearGradient>
-    <linearGradient id="standNeck" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#475569"/>
-      <stop offset="100%" stop-color="#64748B"/>
-    </linearGradient>
-    <linearGradient id="standBase" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#475569"/>
-      <stop offset="50%" stop-color="#94A3B8"/>
-      <stop offset="100%" stop-color="#475569"/>
-    </linearGradient>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>MSI Monitor Ctrl — Dual-Host Toggle Cards</title>
 
-  <!-- Sleek Minimal Stand (flush to bottom edge 256) -->
-  <rect x="112" y="202" width="32" height="38" rx="4" fill="url(#standNeck)"/>
-  <rect x="60" y="236" width="136" height="20" rx="10" fill="url(#standBase)"/>
+  <!-- Stand -->
+  <rect x="216" y="392" width="80" height="84" fill="#252a34" />
+  <rect x="116" y="472" width="280" height="40" rx="20" fill="#353c4a" />
 
-  <!-- Larger QD-OLED Display (flush to top, left, and right edges) -->
-  <rect x="6" y="6" width="244" height="194" rx="28" fill="url(#screenDark)" stroke="url(#oledGlow)" stroke-width="12"/>
+  <!-- Monitor Housing (edge-to-edge 0..512) -->
+  <rect x="4" y="4" width="504" height="388" rx="50" fill="#2b303b" stroke="#3e4554" stroke-width="8" />
 
-  <!-- Crisp White KVM Swap Arrows -->
-  <g fill="none" stroke="#F8FAFC" stroke-width="20" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M66 64 H184"/>
-    <path d="M156 38 L186 64 L156 90"/>
-    <path d="M190 116 H72"/>
-    <path d="M100 90 L70 116 L100 142"/>
-  </g>
+  <!-- Recessed Screen -->
+  <rect x="36" y="36" width="440" height="300" rx="26" fill="#13161c" />
 
-  <!-- Dual Input Status Indicators inside bottom of screen -->
-  <circle cx="112" cy="172" r="8.5" fill="#38BDF8"/>
-  <circle cx="144" cy="172" r="8.5" fill="#64748B"/>
+  <!-- Crimson Chin Accent LED -->
+  <rect x="224" y="357" width="64" height="14" rx="7" fill="#ff3b4e" />
+
+  <!-- Active Host Card (Left) -->
+  <rect x="72" y="94" width="152" height="184" rx="24" fill="#1f242e" stroke="#ff3b4e" stroke-width="12" />
+  <rect x="118" y="172" width="60" height="28" rx="14" fill="#f8fafc" />
+
+  <!-- Standby Host Card (Right) -->
+  <rect x="288" y="94" width="152" height="184" rx="24" fill="#1a1e26" stroke="#333b4a" stroke-width="10" />
+  <rect x="334" y="172" width="60" height="28" rx="14" fill="#475569" />
+
+  <!-- Switch Chevron -->
+  <path d="M 244 158 L 272 186 L 244 214" fill="none" stroke="#ff3b4e" stroke-width="16" stroke-linecap="round" stroke-linejoin="round" />
 </svg>
