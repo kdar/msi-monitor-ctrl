@@ -18,6 +18,13 @@ function sleep_ms(duration) end
 ---@return nil
 function register_hotkey(hotkey, callback) end
 
+---Register a global mouse binding such as "ctrl+shift+MouseBack".
+---Use MouseLeft, MouseMiddle, MouseRight, MouseBack, or MouseForward after any modifiers.
+---The callback runs on release and matches the modifiers held at press time.
+---@param hotkey string
+---@param callback fun(binding: string)
+function register_mouse_hotkey(hotkey, callback) end
+
 ---@param callback function
 ---@return nil
 function register_hotplug(hotkey, callback) end

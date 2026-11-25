@@ -17,11 +17,17 @@ use mouse_position::mouse_position::Mouse as MousePos;
 use rfd::MessageButtons;
 use rfd::MessageDialog;
 use rfd::MessageLevel;
+use tao::event_loop::EventLoopProxy;
 
 use crate::device;
+use crate::events::AppEvent;
 use crate::state::AppState;
 
-pub fn register(lua: &Lua, state: AppState) -> Result<(), mlua::Error> {
+pub fn register(
+  lua: &Lua,
+  state: AppState,
+  event_proxy: EventLoopProxy<AppEvent>,
+) -> Result<(), mlua::Error> {
   let device_open = lua.create_function(
     |_, (vendor_id, product_id): (u16, u16)| -> Result<device::MSIDevice, mlua::Error> {
       let dev = device::MSIDevice::open(vendor_id, product_id)
@@ -59,6 +65,16 @@ pub fn register(lua: &Lua, state: AppState) -> Result<(), mlua::Error> {
       Ok(())
     },
   )?;
+
+  let mouse_hotkeys = state.mouse_hotkeys.clone();
+  let register_mouse_hotkey =
+    lua.create_function(move |_, (binding, callback): (String, Function)| {
+      mouse_hotkeys
+        .lock()
+        .unwrap()
+        .register(binding, callback, &event_proxy)
+        .map_err(mlua::Error::external)
+    })?;
 
   let hotplug_clone = state.hotplug.clone();
   let register_hotplug =
@@ -853,6 +869,7 @@ pub fn register(lua: &Lua, state: AppState) -> Result<(), mlua::Error> {
   globals.set("msgbox", &msgbox)?;
   globals.set("sleep_ms", &sleep_ms)?;
   globals.set("register_hotkey", &register_hotkey)?;
+  globals.set("register_mouse_hotkey", &register_mouse_hotkey)?;
   globals.set("register_hotplug", &register_hotplug)?;
   globals.set("register_screen_edge", &register_screen_edge)?;
   globals.set("main_loop", &main_loop)?;

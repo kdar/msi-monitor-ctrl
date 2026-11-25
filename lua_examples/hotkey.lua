@@ -11,5 +11,7 @@ local error_handler = function(err)
 end
 
 xpcall(register_hotkey, error_handler, "shift+control+alt+ArrowRight", callback)
+-- To also switch from a mouse side button, uncomment this line.
+-- xpcall(register_mouse_hotkey, error_handler, "ctrl+shift+MouseBack", callback)
 
 main_loop()

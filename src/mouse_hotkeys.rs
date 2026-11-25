@@ -1,0 +1,146 @@
+use std::collections::HashMap;
+use std::sync::mpsc;
+use std::thread;
+
+use global_hotkey::hotkey::Modifiers;
+use mlua::Function;
+use tao::event_loop::EventLoopProxy;
+
+use crate::events::AppEvent;
+
+#[cfg(target_os = "linux")]
+#[path = "mouse_hotkeys/linux.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "mouse_hotkeys/macos.rs"]
+mod platform;
+#[cfg(target_os = "windows")]
+#[path = "mouse_hotkeys/windows.rs"]
+mod platform;
+
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+pub enum MouseButton {
+  Left,
+  Middle,
+  Right,
+  Back,
+  Forward,
+}
+
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+struct MouseHotkey {
+  button: MouseButton,
+  modifiers: Modifiers,
+}
+
+impl MouseHotkey {
+  fn parse(binding: &str) -> Result<Self, String> {
+    let mut tokens = binding.rsplit('+').map(str::trim);
+    let button = match tokens
+      .next()
+      .unwrap_or_default()
+      .to_ascii_lowercase()
+      .as_str()
+    {
+      "mouseleft" => MouseButton::Left,
+      "mousemiddle" => MouseButton::Middle,
+      "mouseright" => MouseButton::Right,
+      "mouseback" => MouseButton::Back,
+      "mouseforward" => MouseButton::Forward,
+      other => return Err(format!("invalid mouse button {other:?} in {binding:?}")),
+    };
+    let mut modifiers = Modifiers::empty();
+    for token in tokens {
+      let modifier = match token.to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => Modifiers::CONTROL,
+        "alt" | "option" => Modifiers::ALT,
+        "shift" => Modifiers::SHIFT,
+        "super" | "cmd" | "command" | "win" => Modifiers::SUPER,
+        _ => return Err(format!("invalid mouse hotkey modifier {token:?}")),
+      };
+      if modifiers.contains(modifier) {
+        return Err(format!("duplicate mouse hotkey modifier {token:?}"));
+      }
+      modifiers.insert(modifier);
+    }
+    Ok(Self {
+      button,
+      modifiers,
+    })
+  }
+}
+
+pub enum MouseInput {
+  Pressed(MouseButton, Modifiers),
+  Released(MouseButton),
+}
+
+#[derive(Default)]
+pub struct MouseHotkeys {
+  bindings: HashMap<MouseHotkey, (String, Function)>,
+  pressed: HashMap<MouseButton, Option<MouseHotkey>>,
+}
+
+impl MouseHotkeys {
+  pub fn register(
+    &mut self,
+    name: String,
+    callback: Function,
+    proxy: &EventLoopProxy<AppEvent>,
+  ) -> Result<(), String> {
+    let hotkey = MouseHotkey::parse(&name)?;
+    if self.bindings.contains_key(&hotkey) {
+      return Err(format!("mouse hotkey already registered: {name}"));
+    }
+    if self.bindings.is_empty() {
+      start_listener(proxy.clone())?;
+    }
+    self.bindings.insert(hotkey, (name, callback));
+    Ok(())
+  }
+
+  pub fn on_input(&mut self, input: MouseInput) -> Option<(String, Function)> {
+    match input {
+      MouseInput::Pressed(button, modifiers) => {
+        let hotkey = MouseHotkey {
+          button,
+          modifiers,
+        };
+        let matched = self.bindings.contains_key(&hotkey).then_some(hotkey);
+        self.pressed.insert(button, matched);
+        None
+      },
+      MouseInput::Released(button) => {
+        let hotkey = self.pressed.remove(&button).flatten()?;
+        self.bindings.get(&hotkey).cloned()
+      },
+    }
+  }
+}
+
+fn start_listener(proxy: EventLoopProxy<AppEvent>) -> Result<(), String> {
+  let (ready_tx, ready_rx) = mpsc::channel();
+  thread::Builder::new()
+    .name("mouse-hotkeys".into())
+    .spawn(move || {
+      let mut listening = false;
+      let result = platform::listen(proxy, || {
+        listening = true;
+        let _ = ready_tx.send(Ok(()));
+      });
+      if let Err(err) = result {
+        if listening {
+          tracing::error!("mouse listener stopped: {err}");
+        } else {
+          let _ = ready_tx.send(Err(err));
+        }
+      }
+    })
+    .map_err(|err| format!("could not start mouse listener: {err}"))?;
+  ready_rx
+    .recv()
+    .map_err(|_| "mouse listener exited during setup".to_string())?
+}
+
+#[cfg(test)]
+mod tests;

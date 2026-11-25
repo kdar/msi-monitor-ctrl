@@ -4,6 +4,9 @@ use std::time::Instant;
 
 use device_query::DeviceQuery;
 use display_info::DisplayInfo;
+use enigo::Direction;
+use enigo::Key;
+use enigo::Keyboard;
 use global_hotkey::GlobalHotKeyEvent;
 use global_hotkey::HotKeyState;
 use mlua::Lua;
@@ -16,23 +19,35 @@ use tracing::Level;
 use tracing::event;
 
 use crate::find_screen_edge;
+use crate::mouse_hotkeys::MouseInput;
 use crate::state::AppState;
 
 const SCREEN_EDGE_INTERVAL: Duration = Duration::from_millis(50);
 
-const MODIFIER_RELEASES: &[(device_query::Keycode, rdev::Key)] = &[
-  (device_query::Keycode::LAlt, rdev::Key::Alt),
-  (device_query::Keycode::RAlt, rdev::Key::AltGr),
-  (device_query::Keycode::LControl, rdev::Key::ControlLeft),
-  (device_query::Keycode::RControl, rdev::Key::ControlRight),
-  (device_query::Keycode::LShift, rdev::Key::ShiftLeft),
-  (device_query::Keycode::RShift, rdev::Key::ShiftRight),
-  (device_query::Keycode::LMeta, rdev::Key::MetaLeft),
-  (device_query::Keycode::RMeta, rdev::Key::MetaRight),
+const MODIFIER_RELEASES: &[(device_query::Keycode, Key)] = &[
+  (device_query::Keycode::LAlt, Key::Alt),
+  #[cfg(target_os = "windows")]
+  (device_query::Keycode::RAlt, Key::RMenu),
+  #[cfg(target_os = "macos")]
+  (device_query::Keycode::RAlt, Key::ROption),
+  #[cfg(all(unix, not(target_os = "macos")))]
+  (device_query::Keycode::RAlt, Key::Alt),
+  (device_query::Keycode::LControl, Key::LControl),
+  (device_query::Keycode::RControl, Key::RControl),
+  (device_query::Keycode::LShift, Key::LShift),
+  (device_query::Keycode::RShift, Key::RShift),
+  (device_query::Keycode::LMeta, Key::Meta),
+  #[cfg(target_os = "windows")]
+  (device_query::Keycode::RMeta, Key::RWin),
+  #[cfg(target_os = "macos")]
+  (device_query::Keycode::RMeta, Key::RCommand),
+  #[cfg(all(unix, not(target_os = "macos")))]
+  (device_query::Keycode::RMeta, Key::Meta),
 ];
 
 pub enum AppEvent {
   Hotkey(GlobalHotKeyEvent),
+  MouseInput(MouseInput),
   Hotplug(HotplugEvent),
 }
 
@@ -125,17 +140,25 @@ pub fn run_loop(
             event!(Level::ERROR, "hotkey callback: {}", err);
           }
         }
+      } else if let Event::UserEvent(AppEvent::MouseInput(input)) = event {
+        let binding = state.mouse_hotkeys.lock().unwrap().on_input(input);
+        if let Some((name, callback)) = binding
+          && let Err(err) = callback.call::<()>(name)
+        {
+          event!(Level::ERROR, "mouse hotkey callback: {}", err);
+        }
       } else if let Event::UserEvent(AppEvent::Hotplug(hotplug_event)) = event {
         let hp = hotplug_clone.lock().unwrap();
         if let HotplugEvent::Connected(_) = hotplug_event {
           // When we connect again, make sure all our modifier keys are not pressed down.
           let device_state = device_query::DeviceState::new();
           let keys = device_state.get_keys();
-          for (dq_key, rdev_key) in MODIFIER_RELEASES {
-            if keys.contains(dq_key) {
-              if let Err(e) = rdev::simulate(&rdev::EventType::KeyRelease(*rdev_key)) {
-                event!(Level::ERROR, "simulate key release {:?}: {}", rdev_key, e);
-              }
+          let mut enigo = state.enigo.lock().unwrap();
+          for (dq_key, enigo_key) in MODIFIER_RELEASES {
+            if keys.contains(dq_key)
+              && let Err(e) = enigo.0.key(*enigo_key, Direction::Release)
+            {
+              event!(Level::ERROR, "simulate key release {:?}: {}", enigo_key, e);
             }
           }
         }

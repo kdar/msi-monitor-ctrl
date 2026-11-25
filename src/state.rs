@@ -12,6 +12,8 @@ use mlua::Function;
 use nusb::DeviceId;
 use nusb::DeviceInfo;
 
+use crate::mouse_hotkeys::MouseHotkeys;
+
 pub struct WrappedHotKeyManager(pub GlobalHotKeyManager);
 #[cfg(target_os = "windows")]
 unsafe impl Send for WrappedHotKeyManager {}
@@ -27,6 +29,7 @@ unsafe impl Sync for WrappedEnigo {}
 #[derive(Clone)]
 pub struct AppState {
   pub hotkeys: Arc<Mutex<HashMap<HotKey, Function>>>,
+  pub mouse_hotkeys: Arc<Mutex<MouseHotkeys>>,
   pub hk_manager: Arc<Mutex<WrappedHotKeyManager>>,
   pub hotplug: Arc<Mutex<Option<Function>>>,
   pub screen_edge: Arc<Mutex<Option<Function>>>,

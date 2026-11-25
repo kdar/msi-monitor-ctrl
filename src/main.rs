@@ -33,6 +33,7 @@ mod api;
 mod device;
 mod errors;
 mod events;
+mod mouse_hotkeys;
 mod state;
 use state::AppState;
 
@@ -230,6 +231,7 @@ fn run() -> Result<(), Box<StdError>> {
 
   let state = AppState {
     hotkeys: Arc::new(Mutex::new(HashMap::new())),
+    mouse_hotkeys: Default::default(),
     hk_manager: Arc::new(Mutex::new(WrappedHotKeyManager(hotkeys_manager))),
     hotplug,
     screen_edge: Arc::new(Mutex::new(None)),
@@ -246,7 +248,7 @@ fn run() -> Result<(), Box<StdError>> {
     ))),
   };
 
-  api::register(&lua, state.clone())?;
+  api::register(&lua, state.clone(), event_loop.create_proxy())?;
 
   let cmd_path = std::path::Path::new(&args.cmd);
   if cmd_path.is_file() {
