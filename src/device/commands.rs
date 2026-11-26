@@ -43,12 +43,14 @@ impl CommandCategory {
 pub enum SetEncoding {
   SingleByte,
   Decimal3,
+  PackedTriple,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GetEncoding {
   Decimal3,
   SingleByte,
+  PackedTriple,
   ModelId,
   UartVersion,
   Ascii3,
@@ -219,8 +221,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     category: CommandCategory::Display,
     get_cmd: Some([53, 56, 48, 48, 52, 51, 52, 13]),
     set_cmd: Some([53, 98, 48, 48, 52, 51, 52, 48, 48, 48, 13]),
-    get_encoding: GetEncoding::Decimal3,
-    set_encoding: SetEncoding::Decimal3,
+    get_encoding: GetEncoding::PackedTriple,
+    set_encoding: SetEncoding::PackedTriple,
   },
   CommandSpec {
     name: "color_b",
@@ -633,17 +635,17 @@ pub const COMMANDS: &[CommandSpec] = &[
     category: CommandCategory::Display,
     get_cmd: Some([53, 56, 48, 48, 52, 60, 49, 13]),
     set_cmd: Some([53, 98, 48, 48, 52, 60, 49, 48, 48, 48, 13]),
-    get_encoding: GetEncoding::Decimal3,
-    set_encoding: SetEncoding::Decimal3,
+    get_encoding: GetEncoding::PackedTriple,
+    set_encoding: SetEncoding::PackedTriple,
   },
   CommandSpec {
     name: "hue_rgb",
     label: "Hue RGB",
-    category: CommandCategory::OsdAndRgb,
+    category: CommandCategory::Display,
     get_cmd: Some([53, 56, 48, 48, 52, 60, 48, 13]),
     set_cmd: Some([53, 98, 48, 48, 52, 60, 48, 48, 48, 48, 13]),
-    get_encoding: GetEncoding::Decimal3,
-    set_encoding: SetEncoding::Decimal3,
+    get_encoding: GetEncoding::PackedTriple,
+    set_encoding: SetEncoding::PackedTriple,
   },
   CommandSpec {
     name: "image_anti_blur",
@@ -1119,17 +1121,17 @@ pub const COMMANDS: &[CommandSpec] = &[
     category: CommandCategory::Display,
     get_cmd: Some([53, 56, 48, 48, 52, 59, 49, 13]),
     set_cmd: Some([53, 98, 48, 48, 52, 59, 49, 48, 48, 48, 13]),
-    get_encoding: GetEncoding::Decimal3,
-    set_encoding: SetEncoding::Decimal3,
+    get_encoding: GetEncoding::PackedTriple,
+    set_encoding: SetEncoding::PackedTriple,
   },
   CommandSpec {
     name: "saturation_rgb",
     label: "Saturation RGB",
-    category: CommandCategory::OsdAndRgb,
+    category: CommandCategory::Display,
     get_cmd: Some([53, 56, 48, 48, 52, 59, 48, 13]),
     set_cmd: Some([53, 98, 48, 48, 52, 59, 48, 48, 48, 48, 13]),
-    get_encoding: GetEncoding::Decimal3,
-    set_encoding: SetEncoding::Decimal3,
+    get_encoding: GetEncoding::PackedTriple,
+    set_encoding: SetEncoding::PackedTriple,
   },
   CommandSpec {
     name: "screen_assistance_position_reset",
@@ -1360,6 +1362,20 @@ pub fn build_set_packet(spec: &CommandSpec, value: u32) -> Result<[u8; 64], Stri
       cmd[8] = cmd[8].wrapping_add(digits[1]);
       cmd[9] = cmd[9].wrapping_add(digits[2]);
     },
+    SetEncoding::PackedTriple => {
+      let c0 = (value / 1_000_000) % 1000;
+      let c1 = (value / 1_000) % 1000;
+      let c2 = value % 1000;
+      if c0 > 207 || c1 > 207 || c2 > 207 {
+        return Err(format!(
+          "packed triple components for '{}' must each be 0–207, got ({c0}, {c1}, {c2})",
+          spec.name
+        ));
+      }
+      cmd[7] = cmd[7].wrapping_add(c0 as u8);
+      cmd[8] = cmd[8].wrapping_add(c1 as u8);
+      cmd[9] = cmd[9].wrapping_add(c2 as u8);
+    },
   }
   let mut buf = [0u8; 64];
   buf[0] = INDEX;
@@ -1368,6 +1384,9 @@ pub fn build_set_packet(spec: &CommandSpec, value: u32) -> Result<[u8; 64], Stri
 }
 
 pub fn parse_get_response(spec: &CommandSpec, buf: &[u8; 64]) -> Result<CommandValue, String> {
+  if buf[8..=10] == [0, 0, 0] {
+    return Err(format!("'{}' is not supported by this monitor", spec.name));
+  }
   match spec.get_encoding {
     GetEncoding::Decimal3 => {
       let s = std::str::from_utf8(&buf[8..=10]).map_err(|e| e.to_string())?;
@@ -1392,6 +1411,19 @@ pub fn parse_get_response(spec: &CommandSpec, buf: &[u8; 64]) -> Result<CommandV
           &buf[8..=10]
         ))
       }
+    },
+    GetEncoding::PackedTriple => {
+      if buf[8] < 0x30 || buf[9] < 0x30 || buf[10] < 0x30 {
+        return Err(format!(
+          "invalid packed response for '{}': {:x?}",
+          spec.name,
+          &buf[8..=10]
+        ));
+      }
+      let a = buf[8] - 0x30;
+      let b = buf[9] - 0x30;
+      let c = buf[10] - 0x30;
+      Ok(CommandValue::Text(format!("{a},{b},{c}")))
     },
     GetEncoding::ModelId => crate::device::parse_model_id_response(buf)
       .map(CommandValue::Int)

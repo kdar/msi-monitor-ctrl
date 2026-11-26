@@ -59,4 +59,21 @@ fn parses_decimal_and_string_responses() {
     parse_get_response(edid, &sn_buf).unwrap(),
     CommandValue::Text("MSI1234567890".into())
   );
+
+  let color = find_command("color").unwrap();
+  let mut color_buf = [0u8; 64];
+  color_buf[8] = 0x30 + 100;
+  color_buf[9] = 0x30 + 95;
+  color_buf[10] = 0x30 + 90;
+  assert_eq!(
+    parse_get_response(color, &color_buf).unwrap(),
+    CommandValue::Text("100,95,90".into())
+  );
+
+  let empty_buf = [0u8; 64];
+  assert!(
+    parse_get_response(brightness, &empty_buf)
+      .unwrap_err()
+      .contains("not supported")
+  );
 }

@@ -145,7 +145,11 @@ impl MSIDevice {
 
     self
       .device_handle
-      .read_interrupt(self.in_endpoint.address, &mut buf, timeout)?;
+      .read_interrupt(self.in_endpoint.address, &mut buf, timeout)
+      .map_err(|err| match err {
+        rusb::Error::Timeout => Box::<StdError>::from("not supported by this monitor (no response)"),
+        other => Box::<StdError>::from(other),
+      })?;
 
     if buf[1] != 0x35 {
       return Err(format!("failed to read: {:x?}", buf).into());

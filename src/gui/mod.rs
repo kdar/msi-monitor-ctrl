@@ -422,8 +422,14 @@ impl MonitorApp {
           val.to_string()
         },
         Err(err) => {
-          runtime.push_log(LogKind::Error, format!("Read {} failed: {err}", spec.name));
-          format!("err: {err}")
+          let msg = err.to_string();
+          let short = if msg.contains("not supported") {
+            "unsupported".to_string()
+          } else {
+            format!("err: {msg}")
+          };
+          runtime.push_log(LogKind::Error, format!("Read {} failed: {msg}", spec.name));
+          short
         },
       };
       results.lock().unwrap().feature_read = Some((spec.name, text));
