@@ -1,6 +1,7 @@
 use std::thread;
 use std::time::Duration;
 
+use nusb::MaybeFuture;
 use rusb::Device;
 use rusb::DeviceDescriptor;
 use rusb::DeviceHandle;
@@ -8,8 +9,12 @@ use rusb::Direction;
 use rusb::GlobalContext;
 use rusb::TransferType;
 use rusb::UsbContext;
+use serde::Deserialize;
+use serde::Serialize;
 
 use super::errors::StdError;
+use crate::models;
+use crate::models::ModelCapabilities;
 
 // This is the monitor index which I think increments
 // when you have multiple of these monitors.
@@ -19,6 +24,35 @@ const INDEX: u8 = 0x1;
 const RETURN_VALUE_NUM: usize = 3;
 // This is the index of the end of a generic return from a command.
 const ON_END_INDEX: usize = 10;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbDeviceSummary {
+  pub vendor_id: u16,
+  pub product_id: u16,
+  pub manufacturer: Option<String>,
+  pub product_name: Option<String>,
+  pub is_known_msi: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorProbe {
+  pub vendor_id: u16,
+  pub product_id: u16,
+  pub manufacturer: Option<String>,
+  pub product_name: Option<String>,
+  pub model_id: Option<u32>,
+  pub model_name: Option<String>,
+  pub capabilities: Option<ModelCapabilities>,
+  pub fw_version: Option<String>,
+  pub uart_version: Option<u32>,
+  pub panel_name: Option<String>,
+  pub current_input: Option<u32>,
+  pub current_input_label: Option<String>,
+  pub current_kvm: Option<u32>,
+  pub current_kvm_label: Option<String>,
+  pub supported: bool,
+  pub error: Option<String>,
+}
 
 // usb.idVendor == 0x1462 && usb.idProduct == 0x3fa4
 
@@ -90,13 +124,10 @@ impl MSIDevice {
     Ok(false)
   }
 
-  fn get_uart_cmd(&mut self, packet: [u8; 64]) -> Result<([u8; 64], u32), Box<StdError>> {
+  fn get_uart_raw(&mut self, packet: [u8; 64]) -> Result<[u8; 64], Box<StdError>> {
     let mut buf = [0x00; 64];
 
     // Clear out anything so we can read properly.
-    // Another way to solve this is to use a thread to run in a loop and
-    // continually read interrupts. We then would only store data for interrupts
-    // we are waiting for. Then this function can grab that data when it becomes available.
     for _ in 0..10 {
       self
         .device_handle
@@ -113,61 +144,57 @@ impl MSIDevice {
     self
       .device_handle
       .read_interrupt(self.in_endpoint.address, &mut buf, timeout)?;
-    // 0x1, 0x35, 0x62, 0x30, 0x30, 0x35, 0x30, 0x30, 0x30, 0x30, 0x32, 0xd
 
     if buf[1] != 0x35 {
       return Err(format!("failed to read: {:x?}", buf).into());
     }
 
-    // println!("buf: {:x?}", buf);
+    Ok(buf)
+  }
 
-    // buf:
-    // 0 is index
-    // 1 is header
-    // 2 is R/W
-    // 3 ?
-    // 4 ?
-    // 5 ?
-    // 6 ?
-    // 7 ?
-    // 8-10 is ascii string of the return value.
-    // 11 is end of command marker (0xd)
-
-    // const BASE_CMD_VALUE: u8 = 48;
-    // let mut num = 0;
-    // for i in 0..RETURN_VALUE_NUM {
-    //   num +=
-    //     10u32.pow(i.try_into().unwrap()) * ((buf[ON_END_INDEX - i as usize] - BASE_CMD_VALUE) as u32);
-    // }
-
-    let num =
-      std::str::from_utf8(&buf[(ON_END_INDEX - (RETURN_VALUE_NUM - 1))..=ON_END_INDEX])?.parse()?;
-
-    // println!("{:?}", buf);
-
+  fn get_uart_cmd(&mut self, packet: [u8; 64]) -> Result<([u8; 64], u32), Box<StdError>> {
+    let buf = self.get_uart_raw(packet)?;
+    let num = parse_u32_response(&buf)?;
     Ok((buf, num))
   }
 
-  // pub(crate) fn get_volume(&mut self) -> Result<u32, Box<StdError>> {
-  //   let packet = make_packet(&[INDEX, 0x35, 0x38, 0x30, 0x30, 0x38, 0x37, 0x30, 0xd]);
-  //   let (_, value) = self.get_uart_cmd(packet)?;
-  //   Ok(value)
-  // }
+  pub(crate) fn get_model_id(&mut self) -> Result<u32, Box<StdError>> {
+    let packet = make_packet(&[INDEX, 0x35, 0x38, 0x30, 0x30, 0x31, 0x34, 0x30, 0x0d]);
+    let buf = self.get_uart_raw(packet)?;
+    parse_model_id_response(&buf)
+  }
 
-  // pub(crate) fn test(&mut self) -> Result<u32, Box<StdError>> {
-  //   let packet = make_packet(&[INDEX, 53, 56, 48, 48, 49, 51, 48, 13]);
-  //   let (_, value) = self.get_uart_cmd(packet)?;
-  //   Ok(value)
-  // }
+  pub(crate) fn get_model_name(&mut self) -> Result<String, Box<StdError>> {
+    let id = self.get_model_id()?;
+    Ok(models::capabilities_for_model(id).name)
+  }
+
+  pub(crate) fn get_uart_version(&mut self) -> Result<u32, Box<StdError>> {
+    let packet = make_packet(&[INDEX, 0x35, 0x38, 0x30, 0x30, 0x31, 0x35, 0x30, 0x0d]);
+    let buf = self.get_uart_raw(packet)?;
+    parse_uart_version_response(&buf)
+  }
+
+  pub(crate) fn get_fw_version(&mut self) -> Result<String, Box<StdError>> {
+    let packet = make_packet(&[INDEX, 0x35, 0x38, 0x30, 0x30, 0x31, 0x3c, 0x30, 0x0d]);
+    let buf = self.get_uart_raw(packet)?;
+    parse_fw_version_response(&buf)
+  }
+
+  pub(crate) fn get_panel_name(&mut self) -> Result<String, Box<StdError>> {
+    let packet = make_packet(&[INDEX, 0x35, 0x38, 0x30, 0x30, 0x31, 0x3f, 0x30, 0x0d]);
+    let buf = self.get_uart_raw(packet)?;
+    parse_panel_name_response(&buf)
+  }
 
   pub(crate) fn get_kvm(&mut self) -> Result<u32, Box<StdError>> {
-    let packet = make_packet(&[INDEX, 0x35, 0x38, 0x30, 0x30, 0x38, 0x3e, 0x30, 0xd]);
+    let packet = make_packet(&[INDEX, 0x35, 0x38, 0x30, 0x30, 0x38, 0x3e, 0x30, 0x0d]);
     let (_, value) = self.get_uart_cmd(packet)?;
     Ok(value)
   }
 
   pub(crate) fn get_input(&mut self) -> Result<u32, Box<StdError>> {
-    let packet = make_packet(&[INDEX, 0x35, 0x38, 0x30, 0x30, 0x35, 0x30, 0x30, 0xd]);
+    let packet = make_packet(&[INDEX, 0x35, 0x38, 0x30, 0x30, 0x35, 0x30, 0x30, 0x0d]);
     let (_, value) = self.get_uart_cmd(packet)?;
     Ok(value)
   }
@@ -307,6 +334,165 @@ pub fn make_packet(slice: &[u8]) -> [u8; 64] {
   let n = std::cmp::min(buffer.len(), slice.len());
   buffer[0..n].copy_from_slice(&slice[0..n]);
   buffer
+}
+
+pub(crate) fn parse_u32_response(buf: &[u8; 64]) -> Result<u32, Box<StdError>> {
+  let slice = &buf[(ON_END_INDEX - (RETURN_VALUE_NUM - 1))..=ON_END_INDEX];
+  Ok(std::str::from_utf8(slice)?.parse()?)
+}
+
+/// MSI encodes `CommandType.Model` as `0x30 + model_id` in the last value byte
+/// (`buf[ON_END_INDEX]`), supporting model IDs up to 207, while some firmware may
+/// return a 3-digit ASCII decimal string in `buf[8..=10]`.
+pub(crate) fn parse_model_id_response(buf: &[u8; 64]) -> Result<u32, Box<StdError>> {
+  let slice = &buf[(ON_END_INDEX - (RETURN_VALUE_NUM - 1))..=ON_END_INDEX];
+  if slice.iter().all(|b| b.is_ascii_digit()) {
+    return Ok(std::str::from_utf8(slice)?.parse()?);
+  }
+  let byte = buf[ON_END_INDEX];
+  if byte >= 0x30 {
+    return Ok(u32::from(byte - 0x30));
+  }
+  Err(format!("invalid model id bytes: {:x?}", slice).into())
+}
+
+pub(crate) fn parse_uart_version_response(buf: &[u8; 64]) -> Result<u32, Box<StdError>> {
+  if buf[8] != b'V' {
+    return Ok(0);
+  }
+  let digits = std::str::from_utf8(&buf[9..=10])?;
+  Ok(digits.parse()?)
+}
+
+pub(crate) fn parse_fw_version_response(buf: &[u8; 64]) -> Result<String, Box<StdError>> {
+  let s = std::str::from_utf8(&buf[8..=10])?;
+  Ok(s.trim_matches('\0').trim().to_string())
+}
+
+pub(crate) fn parse_panel_name_response(buf: &[u8; 64]) -> Result<String, Box<StdError>> {
+  let len = usize::from(buf[8]);
+  let start = 9;
+  let end = (start + len).min(buf.len());
+  if len == 0 || start >= end {
+    return Ok(String::new());
+  }
+  Ok(
+    String::from_utf8_lossy(&buf[start..end])
+      .trim_matches('\0')
+      .trim()
+      .to_string(),
+  )
+}
+
+pub fn list_usb_devices() -> Result<Vec<UsbDeviceSummary>, Box<StdError>> {
+  let mut devices: Vec<UsbDeviceSummary> = nusb::list_devices()
+    .wait()
+    .map_err(|e| format!("failed to list USB devices: {e}"))?
+    .map(|d| {
+      let vendor_id = d.vendor_id();
+      let product_id = d.product_id();
+      UsbDeviceSummary {
+        vendor_id,
+        product_id,
+        manufacturer: d.manufacturer_string().map(str::to_string),
+        product_name: d.product_string().map(str::to_string),
+        is_known_msi: models::is_known_msi_usb_id(vendor_id, product_id),
+      }
+    })
+    .collect();
+
+  // Deduplicate by (vid, pid, product_name) and pin known MSI devices to the top.
+  devices.sort_by(|a, b| {
+    b.is_known_msi
+      .cmp(&a.is_known_msi)
+      .then_with(|| a.vendor_id.cmp(&b.vendor_id))
+      .then_with(|| a.product_id.cmp(&b.product_id))
+  });
+  devices.dedup_by(|a, b| a.vendor_id == b.vendor_id && a.product_id == b.product_id);
+  Ok(devices)
+}
+
+pub fn probe_monitor(
+  vendor_id: u16,
+  product_id: u16,
+  manufacturer: Option<String>,
+  product_name: Option<String>,
+) -> MonitorProbe {
+  let mut probe = MonitorProbe {
+    vendor_id,
+    product_id,
+    manufacturer,
+    product_name,
+    model_id: None,
+    model_name: None,
+    capabilities: None,
+    fw_version: None,
+    uart_version: None,
+    panel_name: None,
+    current_input: None,
+    current_input_label: None,
+    current_kvm: None,
+    current_kvm_label: None,
+    supported: false,
+    error: None,
+  };
+
+  let mut dev = match MSIDevice::open(vendor_id, product_id) {
+    Ok(d) => d,
+    Err(err) => {
+      probe.error = Some(err.to_string());
+      return probe;
+    },
+  };
+
+  if let Ok(model_id) = dev.get_model_id() {
+    let caps = models::capabilities_for_model(model_id);
+    probe.model_id = Some(model_id);
+    probe.model_name = Some(caps.name.clone());
+    probe.capabilities = Some(caps);
+  }
+  if let Ok(fw) = dev.get_fw_version()
+    && !fw.is_empty()
+  {
+    probe.fw_version = Some(fw);
+  }
+  if let Ok(uart) = dev.get_uart_version()
+    && uart > 0
+  {
+    probe.uart_version = Some(uart);
+  }
+  if let Ok(panel) = dev.get_panel_name()
+    && !panel.is_empty()
+  {
+    probe.panel_name = Some(panel);
+  }
+  if let Ok(input) = dev.get_input() {
+    probe.current_input = Some(input);
+    probe.current_input_label = Some(models::input_label(probe.capabilities.as_ref(), input));
+  }
+  if probe
+    .capabilities
+    .as_ref()
+    .is_none_or(|c| c.supports_kvm)
+    && let Ok(kvm) = dev.get_kvm()
+  {
+    probe.current_kvm = Some(kvm);
+    probe.current_kvm_label = Some(models::kvm_label(probe.capabilities.as_ref(), kvm));
+  }
+
+  probe.supported = probe.model_id.is_some() || probe.current_input.is_some();
+  probe
+}
+
+pub fn discover_monitors() -> Vec<MonitorProbe> {
+  let Ok(usb_devices) = list_usb_devices() else {
+    return Vec::new();
+  };
+  usb_devices
+    .into_iter()
+    .filter(|d| d.is_known_msi)
+    .map(|d| probe_monitor(d.vendor_id, d.product_id, d.manufacturer, d.product_name))
+    .collect()
 }
 
 fn get_device(

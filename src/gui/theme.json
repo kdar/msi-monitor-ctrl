@@ -1,0 +1,40 @@
+{
+  "name": "Monitor Control",
+  "author": "MSI Monitor Ctrl",
+  "themes": [
+    {
+      "name": "Monitor Control",
+      "mode": "dark",
+      "colors": {
+        "background": "#111216",
+        "foreground": "#EEEFF2",
+        "group_box.background": "#1B1D23",
+        "group_box.foreground": "#EEEFF2",
+        "muted.background": "#252730",
+        "muted.foreground": "#AAADB8",
+        "accent.background": "#30333D",
+        "accent.foreground": "#EEEFF2",
+        "border": "#323540",
+        "window_border": "#323540",
+        "ring": "#F1BE72",
+        "title_bar.background": "#111216",
+        "title_bar.border": "#323540",
+        "primary.background": "#F1BE72",
+        "primary.foreground": "#1C1408",
+        "primary.hover.background": "#FFD397",
+        "primary.active.background": "#DBA85B",
+        "secondary.background": "#292C35",
+        "secondary.foreground": "#EEEFF2",
+        "secondary.hover.background": "#353944",
+        "secondary.active.background": "#3D414D",
+        "success.background": "#86D4AC",
+        "warning.background": "#F1BE72",
+        "danger.background": "#F28B91",
+        "danger.foreground": "#1F0D11",
+        "info.background": "#8ABFE3",
+        "scrollbar.background": "#11121600",
+        "scrollbar.thumb.background": "#5B606D"
+      }
+    }
+  ]
+}

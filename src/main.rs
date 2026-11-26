@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use clap::Parser;
+use clap::Subcommand;
 use directories::ProjectDirs;
 use display_info::DisplayInfo;
 use enigo::Enigo;
@@ -33,7 +34,10 @@ mod api;
 mod device;
 mod errors;
 mod events;
+mod gui;
+mod models;
 mod mouse_hotkeys;
+mod runtime;
 mod state;
 use state::AppState;
 
@@ -71,18 +75,36 @@ fn find_screen_edge(displays: &[DisplayInfo], x: i32, y: i32) -> Option<&'static
   }
 }
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, PartialEq, Eq)]
 #[command(version, about, long_about = None)]
 struct Args {
+  /// Lua script file or inline Lua code to execute in headless CLI mode.
+  /// If omitted (and no subcommand is given), launches the desktop GUI.
   #[arg(short, long)]
-  cmd: String,
+  cmd: Option<String>,
   #[arg(long)]
   console: bool,
   #[arg(long)]
   cwd: Option<String>,
+  #[command(subcommand)]
+  command: Option<CliCommand>,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+enum CliCommand {
+  /// Discover connected MSI monitors and print their model, firmware, and current input/KVM.
+  Probe {
+    /// Output machine-readable JSON instead of a human-readable summary.
+    #[arg(long)]
+    json: bool,
+  },
 }
 
 impl Args {
+  fn is_cli_mode(&self) -> bool {
+    self.cmd.is_some() || self.command.is_some()
+  }
+
   fn for_launch() -> Result<Self, Box<StdError>> {
     if cfg!(target_os = "macos")
       && std::env::args_os().len() == 1
@@ -97,13 +119,19 @@ impl Args {
         std::env::var("HOME")?
       );
       let config = std::path::Path::new(&cwd).join("config.lua");
-      if !config.is_file() {
-        return Err(format!("Create your Lua configuration at {}", config.display()).into());
+      if config.is_file() {
+        return Ok(Self {
+          cmd: None,
+          console: false,
+          cwd: Some(cwd),
+          command: None,
+        });
       }
       return Ok(Self {
-        cmd: "config.lua".into(),
+        cmd: None,
         console: false,
         cwd: Some(cwd),
+        command: None,
       });
     }
     Ok(Self::try_parse()?)
@@ -165,43 +193,113 @@ impl mlua::UserData for device::MSIDevice {
         Ok(())
       },
     );
+
+    methods.add_method_mut("get_model_id", |_, this, ()| -> Result<u32, mlua::Error> {
+      this
+        .get_model_id()
+        .map_err(mlua::ExternalError::into_lua_err)
+    });
+
+    methods.add_method_mut(
+      "get_model_name",
+      |_, this, ()| -> Result<String, mlua::Error> {
+        this
+          .get_model_name()
+          .map_err(mlua::ExternalError::into_lua_err)
+      },
+    );
+
+    methods.add_method_mut(
+      "get_fw_version",
+      |_, this, ()| -> Result<String, mlua::Error> {
+        this
+          .get_fw_version()
+          .map_err(mlua::ExternalError::into_lua_err)
+      },
+    );
+
+    methods.add_method_mut(
+      "get_uart_version",
+      |_, this, ()| -> Result<u32, mlua::Error> {
+        this
+          .get_uart_version()
+          .map_err(mlua::ExternalError::into_lua_err)
+      },
+    );
+
+    methods.add_method_mut(
+      "get_panel_name",
+      |_, this, ()| -> Result<String, mlua::Error> {
+        this
+          .get_panel_name()
+          .map_err(mlua::ExternalError::into_lua_err)
+      },
+    );
   }
 }
 
-fn run() -> Result<(), Box<StdError>> {
-  // let _ = std::process::Command::new("cmd.exe")
-  //   .arg("/c")
-  //   .arg("pause")
-  //   .status();
-
-  // use ddc::Ddc;
-  // use ddc_winapi::Monitor;
-  // for mut ddc in Monitor::enumerate().unwrap() {
-  //   println!("{}", ddc.description());
-  //   let s = ddc.capabilities_string().unwrap();
-  //   println!("{}", String::from_utf8_lossy(&s));
-  //   let v = ddc.get_vcp_feature(0xe3).unwrap();
-  //   println!("{:?}", v);
-  // }
-
-  // let mut dev = device::MSIDevice::open(0x1462, 0x3fa4)?;
-  // dev.test()?;
-
-  // return Ok(());
-
-  let args = Args::for_launch()?;
-
-  if let Some(cwd) = args.cwd {
-    std::env::set_current_dir(cwd)?;
+fn run_probe(json: bool) -> Result<(), Box<StdError>> {
+  let probes = device::discover_monitors();
+  if json {
+    println!("{}", serde_json::to_string_pretty(&probes)?);
+    return Ok(());
   }
 
-  #[cfg(target_os = "windows")]
-  if args.console {
-    unsafe {
-      windows::Win32::System::Console::AllocConsole()?;
+  if probes.is_empty() {
+    println!("No supported MSI USB monitors detected.");
+    println!(
+      "Tip: make sure the monitor's USB-B upstream or USB-C cable is connected (HDMI/DP alone does not carry USB control)."
+    );
+    return Ok(());
+  }
+
+  for (idx, p) in probes.iter().enumerate() {
+    let title = p
+      .model_name
+      .as_deref()
+      .or(p.product_name.as_deref())
+      .unwrap_or("MSI Monitor");
+    let status = if p.supported {
+      "Supported"
+    } else {
+      "Unresponsive / Unsupported"
+    };
+    println!(
+      "[{}] {} (0x{:04x}:0x{:04x}) — {}",
+      idx + 1,
+      title,
+      p.vendor_id,
+      p.product_id,
+      status
+    );
+    if let Some(id) = p.model_id {
+      println!("    Model ID:   {id}");
+    }
+    if let Some(fw) = &p.fw_version {
+      println!("    Firmware:   {fw}");
+    }
+    if let Some(uart) = p.uart_version {
+      println!("    UART Ver:   V{uart}");
+    }
+    if let Some(panel) = &p.panel_name {
+      println!("    Panel:      {panel}");
+    }
+    if let Some(input) = p.current_input {
+      let label = p.current_input_label.as_deref().unwrap_or("Unknown");
+      println!("    Input:      {input} ({label})");
+    }
+    if let Some(kvm) = p.current_kvm {
+      let label = p.current_kvm_label.as_deref().unwrap_or("Unknown");
+      println!("    KVM:        {kvm} ({label})");
+    }
+    if let Some(err) = &p.error {
+      println!("    Error:      {err}");
     }
   }
+  Ok(())
+}
 
+fn run_cli_script(cmd: &str) -> Result<(), Box<StdError>> {
   let event_loop = EventLoopBuilder::<events::AppEvent>::with_user_event().build();
   let hotkey_proxy = event_loop.create_proxy();
   GlobalHotKeyEvent::set_event_handler(Some(move |event| {
@@ -248,19 +346,54 @@ fn run() -> Result<(), Box<StdError>> {
     ))),
   };
 
-  api::register(&lua, state.clone(), event_loop.create_proxy())?;
+  let mouse_proxy = event_loop.create_proxy();
+  let mouse_sink: mouse_hotkeys::MouseSink = Arc::new(move |input| {
+    let _ = mouse_proxy.send_event(events::AppEvent::MouseInput(input));
+  });
+  api::register(&lua, state.clone(), mouse_sink, None)?;
 
-  let cmd_path = std::path::Path::new(&args.cmd);
+  let cmd_path = std::path::Path::new(cmd);
   if cmd_path.is_file() {
     let source = std::fs::read_to_string(cmd_path)
-      .map_err(|e| mlua::Error::RuntimeError(format!("could not read '{}': {}", args.cmd, e)))?;
-    lua.load(&source).set_name(&args.cmd).exec()?;
+      .map_err(|e| mlua::Error::RuntimeError(format!("could not read '{}': {}", cmd, e)))?;
+    lua.load(&source).set_name(cmd).exec()?;
   } else {
-    lua.load(&args.cmd).exec()?;
+    lua.load(cmd).exec()?;
   }
 
   events::run_loop(event_loop, lua, state)?;
   Ok(())
+}
+
+fn run() -> Result<(), Box<StdError>> {
+  let args = Args::for_launch()?;
+
+  if let Some(cwd) = &args.cwd {
+    std::env::set_current_dir(cwd)?;
+  }
+
+  #[cfg(target_os = "windows")]
+  if args.console {
+    unsafe {
+      windows::Win32::System::Console::AllocConsole()?;
+    }
+  } else if args.is_cli_mode() {
+    unsafe {
+      let _ = windows::Win32::System::Console::AttachConsole(
+        windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+      );
+    }
+  }
+
+  match args.command {
+    Some(CliCommand::Probe {
+      json,
+    }) => run_probe(json),
+    None => match args.cmd {
+      Some(cmd) => run_cli_script(&cmd),
+      None => gui::run_gui(),
+    },
+  }
 }
 
 fn setup_logging() -> Result<(), Box<StdError>> {
@@ -281,7 +414,7 @@ fn setup_logging() -> Result<(), Box<StdError>> {
     .with(tracing_subscriber::fmt::layer().pretty())
     .with(
       EnvFilter::builder()
-        .with_default_directive(LevelFilter::DEBUG.into())
+        .with_default_directive(LevelFilter::WARN.into())
         .with_env_var(EnvFilter::DEFAULT_ENV)
         .from_env_lossy(),
     )
@@ -318,3 +451,6 @@ fn main() {
     event!(Level::ERROR, error = err.to_string());
   }
 }
+
+#[cfg(test)]
+mod cli_tests;

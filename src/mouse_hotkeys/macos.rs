@@ -17,18 +17,17 @@ use core_graphics::event::CGEventType;
 use core_graphics::event::CallbackResult;
 use core_graphics::event::EventField;
 use global_hotkey::hotkey::Modifiers;
-use tao::event_loop::EventLoopProxy;
 
 use super::MouseButton;
 use super::MouseInput;
-use crate::events::AppEvent;
+use super::MouseSink;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
   fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
 }
 
-pub(super) fn listen(proxy: EventLoopProxy<AppEvent>, ready: impl FnOnce()) -> Result<(), String> {
+pub(super) fn listen(sink: MouseSink, ready: impl FnOnce()) -> Result<(), String> {
   use CGEventType::LeftMouseDown;
   use CGEventType::LeftMouseUp;
   use CGEventType::OtherMouseDown;
@@ -59,7 +58,7 @@ pub(super) fn listen(proxy: EventLoopProxy<AppEvent>, ready: impl FnOnce()) -> R
           },
           _ => MouseInput::Released(button),
         };
-        let _ = proxy.send_event(AppEvent::MouseInput(input));
+        sink(input);
       }
       CallbackResult::Keep
     },

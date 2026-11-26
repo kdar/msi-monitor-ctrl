@@ -1,0 +1,2074 @@
+pub mod preferences;
+mod theme;
+pub mod tray;
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::base::StyledExt;
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::Disableable;
+use gpui_kit::component::Icon;
+use gpui_kit::component::IndexPath;
+use gpui_kit::component::Selectable;
+use gpui_kit::component::Sizable;
+use gpui_kit::component::TitleBar;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::scroll::ScrollbarMode;
+use gpui_kit::component::select::SearchableVec;
+use gpui_kit::component::select::Select;
+use gpui_kit::component::select::SelectEvent;
+use gpui_kit::component::select::SelectState;
+use gpui_kit::component::slider::Slider;
+use gpui_kit::component::slider::SliderEvent;
+use gpui_kit::component::slider::SliderState;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use preferences::Preferences;
+use theme::Palette;
+use tray::TrayAction;
+use tray::TrayController;
+
+use crate::device;
+use crate::device::MonitorProbe;
+use crate::device::UsbDeviceSummary;
+use crate::models;
+use crate::runtime::LogEntry;
+use crate::runtime::LogKind;
+use crate::runtime::RuntimeHandle;
+use crate::runtime::RuntimeSnapshot;
+use crate::runtime::ScriptStatus;
+
+const DEFINITIONS_LUA: &str = include_str!("../../definitions.lua");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+  Overview,
+  Inspector,
+  Logs,
+  Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogFilter {
+  All,
+  Events,
+  Lua,
+  Errors,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordMode {
+  None,
+  Keyboard,
+  Mouse,
+}
+
+struct AsyncResults {
+  monitors: Option<Vec<MonitorProbe>>,
+  usb_devices: Option<Vec<UsbDeviceSummary>>,
+  status_banner: Option<String>,
+  watch_update: Option<(u32, Option<u32>)>,
+}
+
+struct MonitorApp {
+  tab: Tab,
+  scroll: [ScrollHandle; 4],
+  log_filter: LogFilter,
+  prefs: Preferences,
+  runtime: RuntimeHandle,
+  snapshot: RuntimeSnapshot,
+  logs: Vec<LogEntry>,
+  monitors: Vec<MonitorProbe>,
+  usb_devices: Vec<UsbDeviceSummary>,
+  show_all_usb: bool,
+  probing: bool,
+  watching_osd: bool,
+  watch_history: Vec<String>,
+  last_watched: Option<(u32, Option<u32>)>,
+  record_mode: RecordMode,
+  recorded_binding: Option<(String, bool)>, // (binding_str, is_mouse)
+  status_banner: Option<String>,
+  async_results: Arc<Mutex<AsyncResults>>,
+  tray: Option<TrayController>,
+  theme_select: Entity<SelectState<SearchableVec<SharedString>>>,
+  glass_opacity: Entity<SliderState>,
+  focus_handle: FocusHandle,
+}
+
+impl MonitorApp {
+  fn new(
+    prefs: Preferences,
+    runtime: RuntimeHandle,
+    tray: Option<TrayController>,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) -> Self {
+    let snapshot = runtime.snapshot();
+    let logs = runtime.logs();
+    let async_results = Arc::new(Mutex::new(AsyncResults {
+      monitors: None,
+      usb_devices: None,
+      status_banner: None,
+      watch_update: None,
+    }));
+
+    let theme_names = theme::names(cx);
+    let theme_index = theme_names
+      .iter()
+      .position(|name| name.as_ref() == prefs.theme)
+      .unwrap_or(0);
+    let theme_select = cx.new(|cx| {
+      SelectState::new(
+        SearchableVec::new(theme_names),
+        Some(IndexPath::new(theme_index)),
+        window,
+        cx,
+      )
+      .searchable(true)
+    });
+    cx.subscribe_in(&theme_select, window, |this, _, event, _, cx| {
+      if let SelectEvent::Confirm(Some(name)) = event {
+        let selected = theme::apply(name, cx);
+        this.prefs.theme = selected.to_string();
+        let _ = this.prefs.save();
+        cx.notify();
+      }
+    })
+    .detach();
+
+    let glass_opacity = cx.new(|_| {
+      SliderState::new()
+        .min(50.0)
+        .max(100.0)
+        .step(1.0)
+        .default_value(f32::from(prefs.glass_opacity.clamp(50, 100)))
+    });
+    cx.subscribe_in(&glass_opacity, window, |this, _, event, _, cx| {
+      match event {
+        SliderEvent::Change(value) => {
+          this.prefs.glass_opacity = value.end().round().clamp(50.0, 100.0) as u8;
+          theme::set_glass_opacity(this.prefs.glass_opacity, cx);
+        },
+        SliderEvent::Release(_) => {
+          let _ = this.prefs.save();
+        },
+      }
+      cx.notify();
+    })
+    .detach();
+
+    let mut app = Self {
+      tab: Tab::Overview,
+      scroll: std::array::from_fn(|_| ScrollHandle::new()),
+      log_filter: LogFilter::All,
+      prefs,
+      runtime,
+      snapshot,
+      logs,
+      monitors: Vec::new(),
+      usb_devices: Vec::new(),
+      show_all_usb: false,
+      probing: false,
+      watching_osd: false,
+      watch_history: Vec::new(),
+      last_watched: None,
+      record_mode: RecordMode::None,
+      recorded_binding: None,
+      status_banner: None,
+      async_results,
+      tray,
+      theme_select,
+      glass_opacity,
+      focus_handle: cx.focus_handle(),
+    };
+
+    app.trigger_probe();
+    app.start_poller(cx);
+    app
+  }
+
+  fn start_poller(&self, cx: &mut Context<Self>) {
+    cx.spawn(async move |this, cx| {
+      let mut tick: u64 = 0;
+      loop {
+        cx.background_executor()
+          .timer(Duration::from_millis(250))
+          .await;
+        tick = tick.wrapping_add(1);
+        let mut show_window = false;
+        let keep_going = this.update(cx, |app, cx| {
+          let mut dirty = false;
+
+          // 1. Drain tray menu actions
+          let mut quitting = false;
+          if let Some(tray) = &app.tray {
+            for action in tray.drain_actions() {
+              match action {
+                TrayAction::ShowWindow => {
+                  show_window = true;
+                },
+                TrayAction::ReloadScript => {
+                  app.runtime.reload();
+                  app.status_banner = Some("Reloading Lua script...".into());
+                  dirty = true;
+                },
+                TrayAction::TogglePause => {
+                  let pause = app.snapshot.status != ScriptStatus::Paused;
+                  app.runtime.set_paused(pause);
+                  dirty = true;
+                },
+                TrayAction::Quit => {
+                  quitting = true;
+                },
+              }
+            }
+          }
+          if quitting {
+            app.tray = None;
+            app.runtime.shutdown();
+            cx.defer(|cx| {
+              for win in cx.windows() {
+                let _ = win.update(cx, |_, window, _| window.remove_window());
+              }
+              cx.quit();
+            });
+            return false;
+          }
+
+          // 2. Sync runtime snapshot & logs
+          let next_snap = app.runtime.snapshot();
+          if next_snap.revision != app.snapshot.revision {
+            let usb_changed = next_snap.last_usb_event != app.snapshot.last_usb_event;
+            app.snapshot = next_snap;
+            app.logs = app.runtime.logs();
+            if usb_changed {
+              app.trigger_probe();
+            }
+            dirty = true;
+          }
+
+          // 3. Apply background probe / switch / watch results
+          {
+            let mut res = app.async_results.lock().unwrap();
+            if let Some(monitors) = res.monitors.take() {
+              app.monitors = monitors;
+              app.probing = false;
+              dirty = true;
+            }
+            if let Some(usb) = res.usb_devices.take() {
+              app.usb_devices = usb;
+              dirty = true;
+            }
+            if let Some(banner) = res.status_banner.take() {
+              app.status_banner = Some(banner);
+              dirty = true;
+            }
+            if let Some((input, kvm)) = res.watch_update.take() {
+              if app.last_watched != Some((input, kvm)) {
+                app.last_watched = Some((input, kvm));
+                let caps = app.monitors.first().and_then(|m| m.capabilities.as_ref());
+                let in_label = models::input_label(caps, input);
+                let line = match kvm {
+                  Some(k) => {
+                    format!(
+                      "Input = {input} ({in_label})   |   KVM = {k} ({})",
+                      models::kvm_label(caps, k)
+                    )
+                  },
+                  None => format!("Input = {input} ({in_label})"),
+                };
+                app.watch_history.insert(0, line.clone());
+                app.watch_history.truncate(12);
+                app
+                  .runtime
+                  .push_log(LogKind::Event, format!("OSD Watch: {line}"));
+                dirty = true;
+              }
+            }
+          }
+
+          // 4. Periodic OSD watch poll (every ~1 second when enabled)
+          if app.watching_osd && tick % 4 == 0 {
+            if let Some(mon) = app.monitors.first() {
+              let vid = mon.vendor_id;
+              let pid = mon.product_id;
+              let results = Arc::clone(&app.async_results);
+              std::thread::spawn(move || {
+                if let Ok(mut dev) = device::MSIDevice::open(vid, pid)
+                  && let Ok(input) = dev.get_input()
+                {
+                  let kvm = dev.get_kvm().ok();
+                  results.lock().unwrap().watch_update = Some((input, kvm));
+                }
+              });
+            }
+          }
+
+          if dirty {
+            cx.notify();
+          }
+          true
+        });
+        if show_window {
+          // Run synchronous Win32 ShowWindow/SetForegroundWindow outside the
+          // entity update so WndProc messages cannot re-entrantly borrow App.
+          #[cfg(target_os = "windows")]
+          show_main_window_win32();
+          let _ = cx.update(|cx| cx.activate(true));
+        }
+        if !matches!(keep_going, Ok(true)) {
+          break;
+        }
+      }
+    })
+    .detach();
+  }
+
+  fn trigger_probe(&mut self) {
+    if self.probing {
+      return;
+    }
+    self.probing = true;
+    let results = Arc::clone(&self.async_results);
+    std::thread::spawn(move || {
+      let usb = device::list_usb_devices().unwrap_or_default();
+      let monitors = device::discover_monitors();
+      let mut guard = results.lock().unwrap();
+      guard.usb_devices = Some(usb);
+      guard.monitors = Some(monitors);
+    });
+  }
+
+  fn send_input(&mut self, vid: u16, pid: u16, position: u8) {
+    let results = Arc::clone(&self.async_results);
+    let runtime = self.runtime.clone();
+    std::thread::spawn(move || {
+      let msg = match device::MSIDevice::open(vid, pid).and_then(|mut d| d.set_input(position)) {
+        Ok(()) => {
+          runtime.push_log(LogKind::Event, format!("Set monitor input -> {position}"));
+          format!("Switched input to {position}")
+        },
+        Err(err) => {
+          runtime.push_log(
+            LogKind::Error,
+            format!("Failed to set input {position}: {err}"),
+          );
+          format!("Input switch failed: {err}")
+        },
+      };
+      let monitors = device::discover_monitors();
+      let mut guard = results.lock().unwrap();
+      guard.status_banner = Some(msg);
+      guard.monitors = Some(monitors);
+    });
+  }
+
+  fn send_kvm(&mut self, vid: u16, pid: u16, position: u8) {
+    let results = Arc::clone(&self.async_results);
+    let runtime = self.runtime.clone();
+    std::thread::spawn(move || {
+      let msg = match device::MSIDevice::open(vid, pid).and_then(|mut d| d.set_kvm(position)) {
+        Ok(()) => {
+          runtime.push_log(LogKind::Event, format!("Set monitor KVM -> {position}"));
+          format!("Switched KVM to {position}")
+        },
+        Err(err) => {
+          runtime.push_log(
+            LogKind::Error,
+            format!("Failed to set KVM {position}: {err}"),
+          );
+          format!("KVM switch failed: {err}")
+        },
+      };
+      let monitors = device::discover_monitors();
+      let mut guard = results.lock().unwrap();
+      guard.status_banner = Some(msg);
+      guard.monitors = Some(monitors);
+    });
+  }
+
+  fn open_script_in_editor(&mut self) {
+    let Some(path) = &self.prefs.script_path else {
+      self.status_banner = Some("No Lua script selected yet — pick one in Settings.".into());
+      return;
+    };
+    #[cfg(target_os = "windows")]
+    let res = Command::new("cmd")
+      .args(["/C", "start", "", &path.to_string_lossy()])
+      .spawn();
+    #[cfg(target_os = "macos")]
+    let res = Command::new("open").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let res = Command::new("xdg-open").arg(path).spawn();
+
+    if let Err(err) = res {
+      self.status_banner = Some(format!("Could not open editor: {err}"));
+    }
+  }
+
+  fn browse_script(&mut self) {
+    let picked = rfd::FileDialog::new()
+      .add_filter("Lua scripts", &["lua"])
+      .pick_file();
+    if let Some(path) = picked {
+      self.prefs.script_path = Some(path.clone());
+      let _ = self.prefs.save();
+      self.runtime.load_script(Some(path.clone()));
+      self.status_banner = Some(format!("Loaded {}", path.display()));
+    }
+  }
+
+  fn export_definitions(&mut self) {
+    let dir = self
+      .prefs
+      .script_path
+      .as_ref()
+      .and_then(|p| p.parent().map(PathBuf::from))
+      .unwrap_or_else(preferences::config_dir);
+    let dest = dir.join("definitions.lua");
+    if let Err(err) =
+      std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&dest, DEFINITIONS_LUA))
+    {
+      self.status_banner = Some(format!("Could not export definitions.lua: {err}"));
+    } else {
+      self.status_banner = Some(format!("Exported {}", dest.display()));
+      self.runtime.push_log(
+        LogKind::Event,
+        format!("Exported LuaLS stubs to {}", dest.display()),
+      );
+    }
+  }
+
+  fn copy_text(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    self.status_banner = Some(format!("Copied {label} to clipboard"));
+    cx.notify();
+  }
+
+  fn card(&self, cx: &App) -> Div {
+    div()
+      .min_w_0()
+      .w_full()
+      .flex_shrink_0()
+      .flex()
+      .flex_col()
+      .gap_3()
+      .p_4()
+      .rounded_xl()
+      .bg(cx.theme().group_box)
+  }
+
+  fn section_title(icon: IconName, label: &'static str, cx: &App) -> Div {
+    div()
+      .min_w_0()
+      .flex()
+      .items_center()
+      .gap_2()
+      .font_semibold()
+      .text_size(px(15.0))
+      .child(
+        Icon::new(icon)
+          .size_4()
+          .text_color(cx.theme().muted_foreground),
+      )
+      .child(div().min_w_0().child(label))
+  }
+
+  fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let (pill_label, pill_color) = match &self.snapshot.status {
+      ScriptStatus::Running => ("Lua running", theme.success),
+      ScriptStatus::Paused => ("Lua paused", theme.warning),
+      ScriptStatus::Error(_) => ("Lua error", theme.danger),
+      ScriptStatus::NoScript => ("No Lua script", theme.muted_foreground),
+    };
+
+    let is_paused = self.snapshot.status == ScriptStatus::Paused;
+
+    div()
+      .w_full()
+      .px_5()
+      .py_3()
+      .flex()
+      .flex_shrink_0()
+      .flex_wrap()
+      .gap_2()
+      .items_center()
+      .justify_between()
+      .border_b_1()
+      .border_color(theme.border)
+      .child(
+        div()
+          .flex()
+          .flex_wrap()
+          .items_center()
+          .gap_1()
+          .p_1()
+          .rounded_lg()
+          .bg(theme.muted)
+          .child(self.tab_button(Tab::Overview, "Overview", IconName::LayoutDashboard, cx))
+          .child(self.tab_button(Tab::Inspector, "Inspector", IconName::Search, cx))
+          .child(self.tab_button(Tab::Logs, "Logs", IconName::SquareTerminal, cx))
+          .child(self.tab_button(Tab::Settings, "Settings", IconName::Settings, cx)),
+      )
+      .child(
+        div()
+          .flex()
+          .items_center()
+          .gap_2()
+          .child(
+            div()
+              .px_2()
+              .py_1()
+              .rounded_md()
+              .flex()
+              .items_center()
+              .gap_2()
+              .text_size(px(12.0))
+              .child(div().size(px(7.0)).rounded_full().bg(pill_color))
+              .child(pill_label),
+          )
+          .child(
+            Button::new("hdr-reload")
+              .ghost()
+              .small()
+              .tooltip("Reload Lua script")
+              .label("Reload")
+              .on_click(cx.listener(|this, _, _, cx| {
+                this.runtime.reload();
+                this.status_banner = Some("Reload requested".into());
+                cx.notify();
+              })),
+          )
+          .child(
+            Button::new("hdr-pause")
+              .ghost()
+              .small()
+              .label(if is_paused { "Resume" } else { "Pause" })
+              .on_click(cx.listener(move |this, _, _, cx| {
+                this.runtime.set_paused(!is_paused);
+                cx.notify();
+              })),
+          ),
+      )
+  }
+
+  fn tab_button(
+    &self,
+    tab: Tab,
+    label: &'static str,
+    icon: IconName,
+    cx: &mut Context<Self>,
+  ) -> Button {
+    Button::new(SharedString::from(format!("tab-{label}")))
+      .ghost()
+      .small()
+      .icon(icon)
+      .label(label)
+      .selected(self.tab == tab)
+      .on_click(cx.listener(move |this, _, _, cx| {
+        this.tab = tab;
+        if tab == Tab::Inspector && this.usb_devices.is_empty() {
+          this.trigger_probe();
+        }
+        cx.notify();
+      }))
+  }
+
+  fn render_overview(&self, cx: &mut Context<Self>) -> Div {
+    let theme = cx.theme().clone();
+    let has_script = self.prefs.script_path.is_some();
+    let script_label = self
+      .snapshot
+      .script_path
+      .as_ref()
+      .map(|p| p.display().to_string())
+      .unwrap_or_else(|| "No Lua script configured".into());
+
+    let mut script_card = self.card(cx).child(
+      div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .child(
+          div()
+            .flex_1()
+            .min_w(px(190.0))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Self::section_title(IconName::FileText, "Lua script", cx))
+            .child(
+              div()
+                .text_size(px(13.0))
+                .text_color(theme.muted_foreground)
+                .whitespace_normal()
+                .child(script_label),
+            ),
+        )
+        .child(
+          div()
+            .flex()
+            .gap_2()
+            .child(
+              Button::new("home-browse")
+                .ghost()
+                .when(!has_script, |button| button.primary())
+                .small()
+                .label("Choose script")
+                .on_click(cx.listener(|this, _, _, cx| {
+                  this.browse_script();
+                  cx.notify();
+                })),
+            )
+            .when(has_script, |row| {
+              row.child(
+                Button::new("home-edit")
+                  .small()
+                  .label("Open in editor")
+                  .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_script_in_editor();
+                    cx.notify();
+                  })),
+              )
+            }),
+        ),
+    );
+
+    if let ScriptStatus::Error(err) = &self.snapshot.status {
+      script_card = script_card.child(
+        div()
+          .p_3()
+          .rounded_lg()
+          .bg(theme.danger.opacity(0.12))
+          .border_1()
+          .border_color(theme.danger.opacity(0.5))
+          .text_size(px(12.0))
+          .whitespace_normal()
+          .child(format!("Script error: {err}")),
+      );
+    }
+
+    if self.snapshot.script_path.is_some() {
+      let hotplug = if self.snapshot.has_hotplug {
+        "on"
+      } else {
+        "off"
+      };
+      let screen_edge = if self.snapshot.has_screen_edge {
+        "on"
+      } else {
+        "off"
+      };
+      script_card = script_card.child(
+        div()
+          .text_size(px(12.0))
+          .text_color(theme.muted_foreground)
+          .child(format!(
+            "Keyboard shortcuts {}  ·  Mouse bindings {}  ·  Hotplug {hotplug}  ·  Screen edge {screen_edge}  ·  Timers {}",
+            self.snapshot.hotkeys.len(),
+            self.snapshot.mouse_hotkeys.len(),
+            self.snapshot.interval_count,
+          )),
+      );
+    }
+
+    if !self.snapshot.hotkeys.is_empty() || !self.snapshot.mouse_hotkeys.is_empty() {
+      let mut chips = div().flex().flex_wrap().gap_2();
+      for hk in &self.snapshot.hotkeys {
+        chips = chips.child(
+          div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(theme.muted)
+            .text_size(px(11.0))
+            .font_family("Consolas")
+            .child(format!("Keyboard · {hk}")),
+        );
+      }
+      for mhk in &self.snapshot.mouse_hotkeys {
+        chips = chips.child(
+          div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(theme.muted)
+            .text_size(px(11.0))
+            .font_family("Consolas")
+            .child(format!("Mouse · {mhk}")),
+        );
+      }
+      script_card = script_card.child(chips);
+    }
+
+    let mut monitors_card = self.card(cx).child(
+      div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .child(Self::section_title(
+          IconName::Frame,
+          "Connected monitors",
+          cx,
+        ))
+        .child(
+          Button::new("home-refresh-mon")
+            .ghost()
+            .small()
+            .icon(IconName::RefreshCw)
+            .label(if self.probing {
+              "Scanning…"
+            } else {
+              "Refresh"
+            })
+            .disabled(self.probing)
+            .on_click(cx.listener(|this, _, _, cx| {
+              this.trigger_probe();
+              cx.notify();
+            })),
+        ),
+    );
+
+    if self.monitors.is_empty() {
+      monitors_card = monitors_card.child(
+        div()
+          .text_size(px(13.0))
+          .text_color(theme.muted_foreground)
+          .child(if self.probing {
+            "Looking for MSI monitors over USB…"
+          } else {
+            "No supported MSI monitors found. Connect the monitor’s USB-B upstream or USB-C cable, then refresh."
+          }),
+      );
+    } else {
+      for (idx, mon) in self.monitors.iter().enumerate() {
+        monitors_card = monitors_card.child(self.render_monitor_row(idx, mon, cx));
+      }
+    }
+
+    div()
+      .w_full()
+      .flex()
+      .flex_col()
+      .gap_4()
+      .child(monitors_card)
+      .child(script_card)
+  }
+
+  fn render_monitor_row(&self, idx: usize, mon: &MonitorProbe, cx: &mut Context<Self>) -> Div {
+    let theme = cx.theme().clone();
+    let title = mon
+      .model_name
+      .as_deref()
+      .or(mon.product_name.as_deref())
+      .unwrap_or("MSI Monitor")
+      .to_string();
+    let vid = mon.vendor_id;
+    let pid = mon.product_id;
+    let vid_pid = format!("0x{vid:04x}:0x{pid:04x}");
+
+    let meta_parts: Vec<String> = [
+      mon.model_id.map(|id| format!("Model #{id}")),
+      mon.fw_version.as_ref().map(|fw| format!("FW {fw}")),
+      mon.uart_version.map(|u| format!("UART V{u}")),
+      mon.panel_name.as_ref().map(|p| format!("Panel {p}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let input_text = match (mon.current_input, &mon.current_input_label) {
+      (Some(v), Some(l)) => format!("{v} ({l})"),
+      (Some(v), None) => format!("{v}"),
+      _ => "—".into(),
+    };
+    let kvm_text = match (mon.current_kvm, &mon.current_kvm_label) {
+      (Some(v), Some(l)) => format!("{v} ({l})"),
+      (Some(v), None) => format!("{v}"),
+      _ => "—".into(),
+    };
+
+    let inputs = mon
+      .capabilities
+      .as_ref()
+      .map(|c| c.inputs.clone())
+      .unwrap_or_else(models::default_inputs);
+    let kvm_modes = mon
+      .capabilities
+      .as_ref()
+      .map(|c| c.kvm_modes.clone())
+      .unwrap_or_else(models::default_kvm_modes);
+    let supports_kvm = mon.capabilities.as_ref().is_none_or(|c| c.supports_kvm);
+
+    let mut input_btns = div().flex().flex_wrap().items_center().gap_2().child(
+      div()
+        .text_size(px(11.0))
+        .text_color(theme.muted_foreground)
+        .w(px(46.0))
+        .child("Input:"),
+    );
+    for item in inputs {
+      let val = item.value;
+      let active = mon.current_input == Some(u32::from(val));
+      let btn = Button::new(SharedString::from(format!("mon-{idx}-in-{val}")))
+        .small()
+        .label(format!("{val}: {}", item.label))
+        .on_click(cx.listener(move |this, _, _, cx| {
+          this.send_input(vid, pid, val);
+          cx.notify();
+        }));
+      input_btns = input_btns.child(if active { btn.primary() } else { btn.ghost() });
+    }
+
+    let mut row = div()
+      .min_w_0()
+      .w_full()
+      .p_3()
+      .rounded_lg()
+      .bg(theme.background)
+      .border_1()
+      .border_color(theme.border)
+      .flex()
+      .flex_col()
+      .gap_2()
+      .child(
+        div()
+          .flex()
+          .flex_wrap()
+          .gap_2()
+          .items_center()
+          .justify_between()
+          .child(
+            div()
+              .min_w_0()
+              .flex()
+              .flex_wrap()
+              .items_center()
+              .gap_2()
+              .child(
+                div()
+                  .size(px(8.0))
+                  .flex_shrink_0()
+                  .rounded_full()
+                  .bg(if mon.supported {
+                    theme.success
+                  } else {
+                    theme.warning
+                  }),
+              )
+              .child(
+                div()
+                  .min_w_0()
+                  .whitespace_normal()
+                  .text_size(px(14.0))
+                  .font_semibold()
+                  .child(title),
+              )
+              .child(
+                div()
+                  .px_2()
+                  .py_0p5()
+                  .rounded_md()
+                  .bg(theme.muted)
+                  .text_size(px(11.0))
+                  .font_family("Consolas")
+                  .child(vid_pid),
+              ),
+          )
+          .child(
+            Button::new(SharedString::from(format!("copy-vidpid-{idx}")))
+              .ghost()
+              .small()
+              .label("Copy VID/PID")
+              .on_click(cx.listener(move |this, _, _, cx| {
+                let snippet =
+                  format!("local VENDOR_ID = 0x{vid:04x}\nlocal PRODUCT_ID = 0x{pid:04x}");
+                this.copy_text(snippet, "VID/PID Lua snippet", cx);
+              })),
+          ),
+      )
+      .child(
+        div()
+          .text_size(px(11.0))
+          .text_color(theme.muted_foreground)
+          .child(if meta_parts.is_empty() {
+            format!("Input: {input_text}  ·  KVM: {kvm_text}")
+          } else {
+            format!(
+              "{}  ·  Input: {input_text}  ·  KVM: {kvm_text}",
+              meta_parts.join("  ·  ")
+            )
+          }),
+      )
+      .child(input_btns);
+
+    if supports_kvm {
+      let mut kvm_btns = div().flex().flex_wrap().items_center().gap_2().child(
+        div()
+          .text_size(px(11.0))
+          .text_color(theme.muted_foreground)
+          .w(px(46.0))
+          .child("KVM:"),
+      );
+      for item in kvm_modes {
+        let val = item.value;
+        let active = mon.current_kvm == Some(u32::from(val));
+        let btn = Button::new(SharedString::from(format!("mon-{idx}-kvm-{val}")))
+          .small()
+          .label(format!("{val}: {}", item.label))
+          .on_click(cx.listener(move |this, _, _, cx| {
+            this.send_kvm(vid, pid, val);
+            cx.notify();
+          }));
+        kvm_btns = kvm_btns.child(if active { btn.primary() } else { btn.ghost() });
+      }
+      row = row.child(kvm_btns);
+    }
+
+    if let Some(err) = &mon.error {
+      row = row.child(
+        div()
+          .text_size(px(11.0))
+          .text_color(theme.danger)
+          .whitespace_normal()
+          .child(format!("Probe error: {err}")),
+      );
+    }
+
+    row
+  }
+
+  fn render_inspector(&self, cx: &mut Context<Self>) -> Div {
+    let theme = cx.theme().clone();
+
+    // 1. Input & KVM OSD Prober card
+    let mut prober_card = self.card(cx).child(
+      div()
+        .flex()
+        .flex_wrap()
+        .gap_3()
+        .items_center()
+        .justify_between()
+        .child(
+          div()
+            .min_w(px(220.0))
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Self::section_title(IconName::Eye, "OSD watch", cx))
+            .child(
+              div()
+                .text_size(px(12.0))
+                .text_color(theme.muted_foreground)
+                .child("Turn on Watch, then switch inputs with your monitor's physical OSD joystick to see the exact numbers it reports."),
+            ),
+        )
+        .child(
+          div()
+            .flex()
+            .gap_2()
+            .child({
+              let btn = Button::new("toggle-watch")
+                .small()
+                .label(if self.watching_osd { "Stop Watching" } else { "Watch OSD" })
+                .on_click(cx.listener(|this, _, _, cx| {
+                  this.watching_osd = !this.watching_osd;
+                  if this.watching_osd {
+                    this.last_watched = None;
+                  }
+                  cx.notify();
+                }));
+              if self.watching_osd { btn.primary() } else { btn.ghost() }
+            })
+            .child(
+              Button::new("copy-constants")
+                .ghost()
+                .small()
+                .label("Copy Lua Constants")
+                .on_click(cx.listener(|this, _, _, cx| {
+                  let mon = this.monitors.first();
+                  let (vid, pid) = mon.map(|m| (m.vendor_id, m.product_id)).unwrap_or((0x1462, 0x3fa4));
+                  let snippet = format!(
+                    "local VENDOR_ID = 0x{vid:04x}\nlocal PRODUCT_ID = 0x{pid:04x}\nlocal INPUT = {{ HDMI1 = 0, HDMI2 = 1, DP = 2, TYPE_C = 3 }}\nlocal KVM = {{ AUTO = 0, UPSTREAM = 1, TYPE_C = 2 }}"
+                  );
+                  this.copy_text(snippet, "Lua monitor constants", cx);
+                })),
+            ),
+        ),
+    );
+
+    if !self.watch_history.is_empty() {
+      let mut list = div()
+        .p_3()
+        .rounded_lg()
+        .bg(theme.background)
+        .border_1()
+        .border_color(theme.border)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .font_family("Consolas")
+        .text_size(px(12.0));
+      for line in &self.watch_history {
+        list = list.child(div().child(line.clone()));
+      }
+      prober_card = prober_card.child(list);
+    }
+
+    // 2. Hotkey & Mouse Binding Recorder
+    let record_hint = match self.record_mode {
+      RecordMode::None => {
+        "Click a button below, then press a keyboard shortcut or mouse button + modifiers to get the exact Lua string."
+      },
+      RecordMode::Keyboard => {
+        "Listening for keyboard combo... press your shortcut now (Esc cancels)."
+      },
+      RecordMode::Mouse => {
+        "Listening for mouse click... hold any modifiers and click anywhere in this box."
+      },
+    };
+
+    let mut recorder_card = self
+      .card(cx)
+      .child(Self::section_title(
+        IconName::Settings2,
+        "Binding recorder",
+        cx,
+      ))
+      .child(
+        div()
+          .text_size(px(12.0))
+          .text_color(theme.muted_foreground)
+          .child(record_hint),
+      )
+      .child(
+        div()
+          .flex()
+          .flex_wrap()
+          .items_center()
+          .gap_2()
+          .child({
+            let active = self.record_mode == RecordMode::Keyboard;
+            let btn = Button::new("rec-kb")
+              .small()
+              .label(if active {
+                "Listening (Keyboard)..."
+              } else {
+                "Record Keyboard"
+              })
+              .on_click(cx.listener(move |this, _, window, cx| {
+                this.record_mode = if active {
+                  RecordMode::None
+                } else {
+                  RecordMode::Keyboard
+                };
+                this.focus_handle.focus(window, cx);
+                cx.notify();
+              }));
+            if active { btn.primary() } else { btn.ghost() }
+          })
+          .child({
+            let active = self.record_mode == RecordMode::Mouse;
+            let btn = Button::new("rec-mouse")
+              .small()
+              .label(if active {
+                "Listening (Mouse)..."
+              } else {
+                "Record Mouse"
+              })
+              .on_click(cx.listener(move |this, _, window, cx| {
+                this.record_mode = if active {
+                  RecordMode::None
+                } else {
+                  RecordMode::Mouse
+                };
+                this.focus_handle.focus(window, cx);
+                cx.notify();
+              }));
+            if active { btn.primary() } else { btn.ghost() }
+          }),
+      );
+
+    if self.record_mode == RecordMode::Mouse {
+      recorder_card = recorder_card.child(
+        div()
+          .p_4()
+          .rounded_lg()
+          .bg(theme.muted)
+          .border_1()
+          .border_color(theme.warning)
+          .text_size(px(12.0))
+          .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+              this.finish_mouse_record("MouseLeft", ev.modifiers, cx);
+            }),
+          )
+          .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+              this.finish_mouse_record("MouseMiddle", ev.modifiers, cx);
+            }),
+          )
+          .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+              this.finish_mouse_record("MouseRight", ev.modifiers, cx);
+            }),
+          )
+          .on_mouse_down(
+            MouseButton::Navigate(NavigationDirection::Back),
+            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+              this.finish_mouse_record("MouseBack", ev.modifiers, cx);
+            }),
+          )
+          .on_mouse_down(
+            MouseButton::Navigate(NavigationDirection::Forward),
+            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+              this.finish_mouse_record("MouseForward", ev.modifiers, cx);
+            }),
+          )
+          .child(
+            "Click here with your mouse button + modifiers (Left, Middle, Right, Back, Forward)",
+          ),
+      );
+    }
+
+    if let Some((binding, is_mouse)) = &self.recorded_binding {
+      let lua_call = if *is_mouse {
+        format!(r#"register_mouse_hotkey("{binding}", callback)"#)
+      } else {
+        format!(r#"register_hotkey("{binding}", callback)"#)
+      };
+      let lua_call_copy = lua_call.clone();
+      recorder_card = recorder_card.child(
+        div()
+          .p_3()
+          .rounded_lg()
+          .bg(theme.background)
+          .border_1()
+          .border_color(theme.border)
+          .flex()
+          .flex_wrap()
+          .gap_2()
+          .items_center()
+          .justify_between()
+          .child(
+            div()
+              .min_w_0()
+              .whitespace_normal()
+              .font_family("Consolas")
+              .text_size(px(12.0))
+              .child(lua_call),
+          )
+          .child(
+            Button::new("copy-rec")
+              .small()
+              .ghost()
+              .label("Copy")
+              .on_click(cx.listener(move |this, _, _, cx| {
+                this.copy_text(lua_call_copy.clone(), "binding snippet", cx);
+              })),
+          ),
+      );
+    }
+
+    // 3. USB Device Finder card
+    let mut usb_card = self.card(cx).child(
+      div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .child(Self::section_title(IconName::HardDrive, "USB devices", cx))
+        .child(
+          div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+              Switch::new("show-all-usb")
+                .checked(self.show_all_usb)
+                .label("Show all USB")
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                  this.show_all_usb = *checked;
+                  cx.notify();
+                })),
+            )
+            .child(
+              Button::new("usb-rescan")
+                .ghost()
+                .small()
+                .label("Rescan")
+                .on_click(cx.listener(|this, _, _, cx| {
+                  this.trigger_probe();
+                  cx.notify();
+                })),
+            ),
+        ),
+    );
+
+    if let Some(ev) = &self.snapshot.last_usb_event {
+      usb_card = usb_card.child(
+        div()
+          .px_3()
+          .py_2()
+          .rounded_md()
+          .bg(theme.muted)
+          .text_size(px(11.0))
+          .child(format!("Last hotplug event: {ev}")),
+      );
+    }
+
+    let visible_usb: Vec<&UsbDeviceSummary> = self
+      .usb_devices
+      .iter()
+      .filter(|d| self.show_all_usb || d.is_known_msi)
+      .collect();
+
+    if visible_usb.is_empty() {
+      usb_card = usb_card.child(
+        div()
+          .text_size(px(12.0))
+          .text_color(theme.muted_foreground)
+          .child(
+            "No MSI USB devices found. Toggle 'Show all USB' to inspect all connected USB devices.",
+          ),
+      );
+    } else {
+      let mut list = div().flex().flex_col().gap_1();
+      for (i, d) in visible_usb.into_iter().enumerate() {
+        let vid = d.vendor_id;
+        let pid = d.product_id;
+        let name = d
+          .product_name
+          .as_deref()
+          .or(d.manufacturer.as_deref())
+          .unwrap_or("USB Device")
+          .to_string();
+        let badge = if d.is_known_msi { "MSI" } else { "USB" };
+        list = list.child(
+          div()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .child(
+              div()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                  div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(if d.is_known_msi {
+                      theme.success.opacity(0.16)
+                    } else {
+                      theme.muted
+                    })
+                    .text_size(px(10.0))
+                    .child(badge),
+                )
+                .child(
+                  div()
+                    .font_family("Consolas")
+                    .text_size(px(12.0))
+                    .child(format!("0x{vid:04x}:0x{pid:04x}")),
+                )
+                .child(
+                  div()
+                    .text_size(px(12.0))
+                    .whitespace_normal()
+                    .text_color(theme.muted_foreground)
+                    .child(name),
+                ),
+            )
+            .child(
+              Button::new(SharedString::from(format!("copy-usb-{i}")))
+                .ghost()
+                .small()
+                .label("Copy")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                  this.copy_text(
+                    format!("local VENDOR_ID = 0x{vid:04x}\nlocal PRODUCT_ID = 0x{pid:04x}"),
+                    "USB VID/PID",
+                    cx,
+                  );
+                })),
+            ),
+        );
+      }
+      usb_card = usb_card.child(list);
+    }
+
+    div()
+      .w_full()
+      .flex()
+      .flex_col()
+      .gap_4()
+      .child(prober_card)
+      .child(recorder_card)
+      .child(usb_card)
+  }
+
+  fn finish_mouse_record(&mut self, button_name: &str, mods: Modifiers, cx: &mut Context<Self>) {
+    let mut parts: Vec<&str> = Vec::new();
+    if mods.control {
+      parts.push("ctrl");
+    }
+    if mods.shift {
+      parts.push("shift");
+    }
+    if mods.alt {
+      parts.push("alt");
+    }
+    if mods.platform {
+      parts.push("super");
+    }
+    parts.push(button_name);
+    self.recorded_binding = Some((parts.join("+"), true));
+    self.record_mode = RecordMode::None;
+    cx.notify();
+  }
+
+  fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    if self.record_mode != RecordMode::Keyboard {
+      return;
+    }
+    let key = event.keystroke.key.as_str();
+    if key.eq_ignore_ascii_case("escape") {
+      self.record_mode = RecordMode::None;
+      cx.notify();
+      return;
+    }
+    if matches!(
+      key.to_ascii_lowercase().as_str(),
+      "control" | "shift" | "alt" | "meta" | "super"
+    ) {
+      return;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mods = event.keystroke.modifiers;
+    if mods.shift {
+      parts.push("shift".into());
+    }
+    if mods.control {
+      parts.push("control".into());
+    }
+    if mods.alt {
+      parts.push("alt".into());
+    }
+    if mods.platform {
+      parts.push("super".into());
+    }
+    let formatted_key = match key {
+      "up" => "ArrowUp".into(),
+      "down" => "ArrowDown".into(),
+      "left" => "ArrowLeft".into(),
+      "right" => "ArrowRight".into(),
+      "enter" => "Enter".into(),
+      "space" => "Space".into(),
+      "tab" => "Tab".into(),
+      "backspace" => "Backspace".into(),
+      other if other.len() == 1 => other.to_ascii_uppercase(),
+      other => other.to_string(),
+    };
+    parts.push(formatted_key);
+    self.recorded_binding = Some((parts.join("+"), false));
+    self.record_mode = RecordMode::None;
+    cx.notify();
+  }
+
+  fn render_logs(&self, cx: &mut Context<Self>) -> Div {
+    let theme = cx.theme().clone();
+    let filtered: Vec<&LogEntry> = self
+      .logs
+      .iter()
+      .rev()
+      .filter(|entry| {
+        match self.log_filter {
+          LogFilter::All => true,
+          LogFilter::Events => entry.kind == LogKind::Event,
+          LogFilter::Lua => entry.kind == LogKind::Lua,
+          LogFilter::Errors => entry.kind == LogKind::Error,
+        }
+      })
+      .collect();
+
+    let all_text = filtered
+      .iter()
+      .rev()
+      .map(|e| format!("[{}] {}", e.timestamp_secs, e.message))
+      .collect::<Vec<_>>()
+      .join("\n");
+
+    let controls = div()
+      .flex()
+      .flex_wrap()
+      .gap_2()
+      .items_center()
+      .justify_between()
+      .child(
+        div()
+          .flex()
+          .gap_1()
+          .child(self.filter_btn(LogFilter::All, "All", cx))
+          .child(self.filter_btn(LogFilter::Events, "Events", cx))
+          .child(self.filter_btn(LogFilter::Lua, "Lua", cx))
+          .child(self.filter_btn(LogFilter::Errors, "Errors", cx)),
+      )
+      .child(
+        div()
+          .flex()
+          .gap_2()
+          .child(
+            Button::new("logs-copy")
+              .ghost()
+              .small()
+              .label("Copy")
+              .on_click(cx.listener(move |this, _, _, cx| {
+                this.copy_text(all_text.clone(), "logs", cx);
+              })),
+          )
+          .child(
+            Button::new("logs-clear")
+              .ghost()
+              .small()
+              .label("Clear")
+              .on_click(cx.listener(|this, _, _, cx| {
+                this.runtime.clear_logs();
+                this.logs.clear();
+                cx.notify();
+              })),
+          ),
+      );
+
+    let mut list = div()
+      .w_full()
+      .p_3()
+      .rounded_lg()
+      .bg(theme.background)
+      .border_1()
+      .border_color(theme.border)
+      .flex()
+      .flex_col()
+      .gap_1()
+      .font_family("Consolas")
+      .text_size(px(11.5));
+
+    if filtered.is_empty() {
+      list = list.child(
+        div()
+          .text_color(theme.muted_foreground)
+          .child("No matching log entries."),
+      );
+    } else {
+      for entry in filtered.into_iter().take(120) {
+        let color = match entry.kind {
+          LogKind::Error => theme.danger,
+          LogKind::Lua => theme.info,
+          LogKind::Event => theme.success,
+        };
+        let tag = match entry.kind {
+          LogKind::Error => "ERR",
+          LogKind::Lua => "LUA",
+          LogKind::Event => "EVT",
+        };
+        list = list.child(
+          div()
+            .flex()
+            .gap_2()
+            .child(
+              div()
+                .flex_shrink_0()
+                .text_color(color)
+                .child(format!("[{tag}]")),
+            )
+            .child(
+              div()
+                .min_w_0()
+                .flex_1()
+                .whitespace_normal()
+                .child(entry.message.clone()),
+            ),
+        );
+      }
+    }
+
+    self
+      .card(cx)
+      .child(Self::section_title(
+        IconName::SquareTerminal,
+        "Activity log",
+        cx,
+      ))
+      .child(controls)
+      .child(list)
+  }
+
+  fn filter_btn(
+    &self,
+    filter: LogFilter,
+    label: &'static str,
+    cx: &mut Context<Self>,
+  ) -> impl IntoElement {
+    Button::new(SharedString::from(format!("log-filter-{label}")))
+      .ghost()
+      .small()
+      .label(label)
+      .selected(self.log_filter == filter)
+      .on_click(cx.listener(move |this, _, _, cx| {
+        this.log_filter = filter;
+        cx.notify();
+      }))
+  }
+
+  fn render_settings(&self, cx: &mut Context<Self>) -> Div {
+    let theme = cx.theme().clone();
+    let script_display = self
+      .prefs
+      .script_path
+      .as_ref()
+      .map(|p| p.display().to_string())
+      .unwrap_or_else(|| "None selected".into());
+
+    let script_card = self
+      .card(cx)
+      .child(Self::section_title(IconName::FileText, "Lua script", cx))
+      .child(
+        div()
+          .flex()
+          .flex_wrap()
+          .items_center()
+          .justify_between()
+          .gap_2()
+          .child(
+            div()
+              .flex_1()
+              .min_w(px(150.0))
+              .text_size(px(12.0))
+              .whitespace_normal()
+              .text_color(theme.muted_foreground)
+              .font_family("Consolas")
+              .child(script_display),
+          )
+          .child(
+            Button::new("set-browse")
+              .small()
+              .label("Choose script")
+              .on_click(cx.listener(|this, _, _, cx| {
+                this.browse_script();
+                cx.notify();
+              })),
+          )
+          .child(
+            Button::new("set-clear")
+              .ghost()
+              .small()
+              .label("Clear")
+              .on_click(cx.listener(|this, _, _, cx| {
+                this.prefs.script_path = None;
+                let _ = this.prefs.save();
+                this.runtime.load_script(None);
+                cx.notify();
+              })),
+          ),
+      )
+      .child(
+        div()
+          .flex()
+          .items_center()
+          .justify_between()
+          .gap_3()
+          .pt_3()
+          .border_t_1()
+          .border_color(theme.border)
+          .child(
+            div()
+              .text_size(px(12.0))
+              .child("Auto-reload script when saved"),
+          )
+          .child(
+            Switch::new("set-auto-reload")
+              .accessibility_label("Auto-reload script when saved")
+              .checked(self.prefs.auto_reload)
+              .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                this.prefs.auto_reload = *checked;
+                let _ = this.prefs.save();
+                this.runtime.set_auto_reload(*checked);
+                cx.notify();
+              })),
+          ),
+      )
+      .child(
+        div()
+          .flex()
+          .flex_wrap()
+          .gap_2()
+          .items_center()
+          .justify_between()
+          .pt_3()
+          .border_t_1()
+          .border_color(theme.border)
+          .child(
+            div()
+              .text_size(px(12.0))
+              .text_color(theme.muted_foreground)
+              .child("Export LuaLS type definitions (definitions.lua) next to your script"),
+          )
+          .child(
+            Button::new("set-export-defs")
+              .small()
+              .ghost()
+              .label("Export definitions.lua")
+              .on_click(cx.listener(|this, _, _, cx| {
+                this.export_definitions();
+                cx.notify();
+              })),
+          ),
+      );
+
+    let app_card = self
+      .card(cx)
+      .child(Self::section_title(
+        IconName::Settings,
+        "Desktop and tray",
+        cx,
+      ))
+      .child(
+        div()
+          .flex()
+          .items_center()
+          .justify_between()
+          .gap_3()
+          .pt_3()
+          .border_t_1()
+          .border_color(theme.border)
+          .child(div().text_size(px(12.0)).child("Launch at login"))
+          .child(
+            Switch::new("set-login")
+              .accessibility_label("Launch at login")
+              .checked(self.prefs.launch_at_login)
+              .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                match preferences::apply_launch_at_login(*checked) {
+                  Ok(()) => {
+                    this.prefs.launch_at_login = *checked;
+                    let _ = this.prefs.save();
+                    this.status_banner = Some(if *checked {
+                      "Enabled launch at login".into()
+                    } else {
+                      "Disabled launch at login".into()
+                    });
+                  },
+                  Err(err) => {
+                    this.status_banner = Some(err);
+                  },
+                }
+                cx.notify();
+              })),
+          ),
+      )
+      .child(
+        div()
+          .flex()
+          .items_center()
+          .justify_between()
+          .gap_3()
+          .pt_3()
+          .border_t_1()
+          .border_color(theme.border)
+          .child(
+            div()
+              .text_size(px(12.0))
+              .child("Close window to system tray"),
+          )
+          .child(
+            Switch::new("set-close-tray")
+              .accessibility_label("Close window to system tray")
+              .checked(self.prefs.close_to_tray)
+              .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                this.prefs.close_to_tray = *checked;
+                let _ = this.prefs.save();
+                cx.notify();
+              })),
+          ),
+      )
+      .child(
+        div()
+          .flex()
+          .items_center()
+          .justify_between()
+          .gap_3()
+          .pt_3()
+          .border_t_1()
+          .border_color(theme.border)
+          .child(div().text_size(px(12.0)).child("Start minimized to tray"))
+          .child(
+            Switch::new("set-start-min")
+              .accessibility_label("Start minimized to tray")
+              .checked(self.prefs.start_minimized)
+              .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                this.prefs.start_minimized = *checked;
+                let _ = this.prefs.save();
+                cx.notify();
+              })),
+          ),
+      );
+
+    let appearance_card = self
+      .card(cx)
+      .child(Self::section_title(IconName::Palette, "Appearance", cx))
+      .child(
+        div()
+          .flex()
+          .items_center()
+          .justify_between()
+          .gap_4()
+          .child(
+            div()
+              .flex()
+              .flex_col()
+              .gap_0p5()
+              .child(div().text_size(px(12.0)).font_medium().child("Theme"))
+              .child(
+                div()
+                  .text_size(px(11.0))
+                  .text_color(Palette::MutedText.color(cx))
+                  .child("Choose a bundled color palette."),
+              ),
+          )
+          .child(
+            div().w(px(240.0)).child(
+              Select::new(&self.theme_select)
+                .bg(Palette::Input.color(cx))
+                .search_placeholder("Search themes…")
+                .w_full(),
+            ),
+          ),
+      )
+      .child(
+        div()
+          .flex()
+          .items_center()
+          .justify_between()
+          .gap_4()
+          .child(
+            div()
+              .flex()
+              .flex_col()
+              .gap_0p5()
+              .child(div().text_size(px(12.0)).font_medium().child("Frosted glass"))
+              .child(
+                div()
+                  .text_size(px(11.0))
+                  .text_color(Palette::MutedText.color(cx))
+                  .child(if theme::glass_supported(cx) {
+                    "Use translucent blurred window surfaces."
+                  } else {
+                    "OS transparency effects are off or unavailable. Solid surfaces are used."
+                  }),
+              ),
+          )
+          .child(
+            Switch::new("set-glass")
+              .checked(self.prefs.frosted_glass)
+              .color(Palette::Accent.color(cx))
+              .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                this.prefs.frosted_glass = *checked;
+                theme::set_glass(*checked, cx);
+                let _ = this.prefs.save();
+                cx.notify();
+              })),
+          ),
+      )
+      .child(
+        div()
+          .flex()
+          .items_center()
+          .justify_between()
+          .gap_4()
+          .child(
+            div()
+              .flex()
+              .flex_col()
+              .gap_0p5()
+              .child(div().text_size(px(12.0)).font_medium().child("Glass opacity"))
+              .child(
+                div()
+                  .text_size(px(11.0))
+                  .text_color(Palette::MutedText.color(cx))
+                  .child("Adjust tint opacity behind translucent surfaces (50%–100%)."),
+              ),
+          )
+          .child(
+            div()
+              .w(px(240.0))
+              .flex()
+              .items_center()
+              .gap_3()
+              .child(div().flex_1().min_w_0().child(Slider::new(&self.glass_opacity)))
+              .child(
+                div()
+                  .w(px(38.0))
+                  .text_size(px(12.0))
+                  .font_family("Consolas")
+                  .text_color(Palette::MutedText.color(cx))
+                  .child(format!("{}%", self.prefs.glass_opacity)),
+              ),
+          ),
+      );
+
+    div()
+      .w_full()
+      .flex()
+      .flex_col()
+      .gap_4()
+      .child(appearance_card)
+      .child(script_card)
+      .child(app_card)
+  }
+}
+
+impl Render for MonitorApp {
+  fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let content = match self.tab {
+      Tab::Overview => self.render_overview(cx),
+      Tab::Inspector => self.render_inspector(cx),
+      Tab::Logs => self.render_logs(cx),
+      Tab::Settings => self.render_settings(cx),
+    };
+
+    let tab_index = self.tab as usize;
+    let scroll = &self.scroll[tab_index];
+    let body = div()
+      .relative()
+      .flex_1()
+      .w_full()
+      .min_h_0()
+      .flex()
+      .flex_col()
+      .child(
+        div()
+          .id(("page-scroll", tab_index))
+          .min_h_0()
+          .min_w_0()
+          .flex_1()
+          .overflow_y_scroll()
+          .track_scroll(scroll)
+          .child(
+            div()
+              .w_full()
+              .max_w(px(920.0))
+              .mx_auto()
+              .p_5()
+              .child(content),
+          ),
+      )
+      .child(
+        div().absolute().inset_0().child(
+          Scrollbar::vertical(scroll)
+            .id(("page-scrollbar", tab_index))
+            .mode(ScrollbarMode::Always)
+            .viewport_from_layout(),
+        ),
+      );
+
+    let banner = self.status_banner.as_ref().map(|message| {
+      div()
+        .w_full()
+        .max_w(px(920.0))
+        .mx_auto()
+        .px_5()
+        .pt_3()
+        .child(
+          div()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(theme.muted)
+            .border_l_2()
+            .border_color(theme.info)
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Icon::new(IconName::Info).size_4().text_color(theme.info))
+            .child(
+              div()
+                .min_w_0()
+                .flex_1()
+                .whitespace_normal()
+                .text_size(px(12.0))
+                .child(message.clone()),
+            )
+            .child(
+              Button::new("dismiss-banner")
+                .ghost()
+                .small()
+                .icon(IconName::Close)
+                .accessibility_label("Dismiss message")
+                .tooltip("Dismiss message")
+                .on_click(cx.listener(|this, _, _, cx| {
+                  this.status_banner = None;
+                  cx.notify();
+                })),
+            ),
+        )
+    });
+
+    div()
+      .track_focus(&self.focus_handle)
+      .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+        this.handle_key_down(event, cx);
+      }))
+      .size_full()
+      .flex()
+      .flex_col()
+      .bg(theme::window_surface(cx))
+      .text_color(Palette::Text.color(cx))
+      .text_size(px(14.0))
+      .child(
+        TitleBar::new()
+          .border_0()
+          .bg(Palette::TitleBar.color(cx))
+          .text_color(Palette::Text.color(cx))
+          .child(
+            div()
+              .h_full()
+              .flex()
+              .items_center()
+              .text_size(px(12.0))
+              .font_medium()
+              .text_color(Palette::Text.color(cx))
+              .child("MSI Monitor Ctrl"),
+          ),
+      )
+      .child(self.render_header(cx))
+      .children(banner)
+      .child(body)
+  }
+}
+
+#[cfg(target_os = "windows")]
+fn find_main_hwnd() -> Option<windows::Win32::Foundation::HWND> {
+  use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+  use windows::core::w;
+  unsafe { FindWindowW(None, w!("MSI Monitor Ctrl")).ok() }.filter(|h| !h.is_invalid())
+}
+
+#[cfg(target_os = "windows")]
+fn hide_main_window_win32() -> bool {
+  use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+  use windows::Win32::UI::WindowsAndMessaging::ShowWindow;
+  if let Some(hwnd) = find_main_hwnd() {
+    unsafe {
+      let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    return true;
+  }
+  false
+}
+
+#[cfg(target_os = "windows")]
+fn show_main_window_win32() {
+  use windows::Win32::UI::WindowsAndMessaging::SW_RESTORE;
+  use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+  use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+  use windows::Win32::UI::WindowsAndMessaging::ShowWindow;
+  if let Some(hwnd) = find_main_hwnd() {
+    unsafe {
+      let _ = ShowWindow(hwnd, SW_SHOW);
+      let _ = ShowWindow(hwnd, SW_RESTORE);
+      let _ = SetForegroundWindow(hwnd);
+    }
+  }
+}
+
+pub fn run_gui() -> Result<(), Box<crate::errors::StdError>> {
+  let prefs = Preferences::load();
+  let start_minimized = prefs.start_minimized;
+  let runtime = RuntimeHandle::start(prefs.script_path.clone(), prefs.auto_reload)?;
+
+  gpui_kit::application()
+    .with_assets(gpui_kit::assets::Assets)
+    .run(move |cx| {
+      gpui_kit::init(cx);
+      theme::init(cx);
+      theme::init_glass(prefs.frosted_glass, prefs.glass_opacity, cx);
+      theme::apply(&prefs.theme, cx);
+
+      let tray = TrayController::new().ok();
+      let runtime_close = runtime.clone();
+      cx.on_window_closed(move |cx, _| {
+        if cx.windows().is_empty() {
+          runtime_close.shutdown();
+          cx.defer(|cx| cx.quit());
+        }
+      })
+      .detach();
+
+      let mut options = TitleBar::window_options();
+      options.window_min_size = Some(size(px(440.0), px(360.0)));
+      options.window_background = theme::background_appearance(cx);
+      if let Some(tb) = options.titlebar.as_mut() {
+        tb.title = Some("MSI Monitor Ctrl".into());
+      }
+      options.show = !start_minimized;
+      options.focus = !start_minimized;
+      options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
+        None,
+        size(px(800.0), px(640.0)),
+        cx,
+      )));
+
+      let _ = cx.open_window(options, |window, cx| {
+        let view = cx.new(|cx| MonitorApp::new(prefs, runtime, tray, window, cx));
+        let weak = view.downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+          let close_to_tray = weak
+            .read_with(cx, |app, _| app.prefs.close_to_tray && app.tray.is_some())
+            .unwrap_or(false);
+          if close_to_tray {
+            #[cfg(target_os = "windows")]
+            if hide_main_window_win32() {
+              return false;
+            }
+          }
+          true
+        });
+        cx.new(|cx| gpui_kit::base::Root::new(view, window, cx).bg(transparent_black()))
+      });
+
+      if !start_minimized {
+        cx.activate(true);
+      }
+    });
+
+  Ok(())
+}

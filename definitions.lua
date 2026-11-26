@@ -94,6 +94,27 @@ function device_open(vendor_id, product_id) end
 ---@return boolean
 function device_is_connected(vendor_id, product_id) end
 
+---@class DiscoveredMonitor
+---@field vendor_id integer
+---@field product_id integer
+---@field product_name string?
+---@field manufacturer string?
+---@field model_id integer?
+---@field model_name string?
+---@field fw_version string?
+---@field uart_version integer?
+---@field panel_name string?
+---@field current_input integer?
+---@field current_input_label string?
+---@field current_kvm integer?
+---@field current_kvm_label string?
+---@field supported boolean
+---@field supports_kvm boolean
+
+---Discover and probe all connected MSI monitors.
+---@return DiscoveredMonitor[]
+function device_discover() end
+
 ---@param self self
 ---@return integer
 function Device:get_kvm() end
@@ -111,3 +132,23 @@ function Device:get_input() end
 ---@param position integer
 ---@return nil
 function Device:set_input(position) end
+
+---@param self self
+---@return integer
+function Device:get_model_id() end
+
+---@param self self
+---@return string
+function Device:get_model_name() end
+
+---@param self self
+---@return string
+function Device:get_fw_version() end
+
+---@param self self
+---@return integer
+function Device:get_uart_version() end
+
+---@param self self
+---@return string
+function Device:get_panel_name() end

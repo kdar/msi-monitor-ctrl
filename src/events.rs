@@ -132,7 +132,7 @@ pub fn run_loop(
         *control_flow = wait_for_next_check(next_interval, next_edge_check);
       } else if let Event::UserEvent(AppEvent::Hotkey(hk_event)) = event {
         let hk = hotkeys_clone.lock().unwrap();
-        for (hk, callback) in hk.iter() {
+        for (hk, (_, callback)) in hk.iter() {
           if hk.id() == hk_event.id()
             && hk_event.state == HotKeyState::Released
             && let Err(err) = callback.call::<()>((hk.to_string(),))

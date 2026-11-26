@@ -1,12 +1,12 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
 
 use global_hotkey::hotkey::Modifiers;
 use mlua::Function;
-use tao::event_loop::EventLoopProxy;
 
-use crate::events::AppEvent;
+pub type MouseSink = Arc<dyn Fn(MouseInput) + Send + Sync>;
 
 #[cfg(target_os = "linux")]
 #[path = "mouse_hotkeys/linux.rs"]
@@ -79,6 +79,7 @@ pub enum MouseInput {
 pub struct MouseHotkeys {
   bindings: HashMap<MouseHotkey, (String, Function)>,
   pressed: HashMap<MouseButton, Option<MouseHotkey>>,
+  listener_started: bool,
 }
 
 impl MouseHotkeys {
@@ -86,17 +87,29 @@ impl MouseHotkeys {
     &mut self,
     name: String,
     callback: Function,
-    proxy: &EventLoopProxy<AppEvent>,
+    sink: &MouseSink,
   ) -> Result<(), String> {
     let hotkey = MouseHotkey::parse(&name)?;
     if self.bindings.contains_key(&hotkey) {
       return Err(format!("mouse hotkey already registered: {name}"));
     }
-    if self.bindings.is_empty() {
-      start_listener(proxy.clone())?;
+    if !self.listener_started {
+      start_listener(Arc::clone(sink))?;
+      self.listener_started = true;
     }
     self.bindings.insert(hotkey, (name, callback));
     Ok(())
+  }
+
+  pub fn clear(&mut self) {
+    self.bindings.clear();
+    self.pressed.clear();
+  }
+
+  pub fn names(&self) -> Vec<String> {
+    let mut names: Vec<String> = self.bindings.values().map(|(n, _)| n.clone()).collect();
+    names.sort();
+    names
   }
 
   pub fn on_input(&mut self, input: MouseInput) -> Option<(String, Function)> {
@@ -118,13 +131,13 @@ impl MouseHotkeys {
   }
 }
 
-fn start_listener(proxy: EventLoopProxy<AppEvent>) -> Result<(), String> {
+fn start_listener(sink: MouseSink) -> Result<(), String> {
   let (ready_tx, ready_rx) = mpsc::channel();
   thread::Builder::new()
     .name("mouse-hotkeys".into())
     .spawn(move || {
       let mut listening = false;
-      let result = platform::listen(proxy, || {
+      let result = platform::listen(sink, || {
         listening = true;
         let _ = ready_tx.send(Ok(()));
       });

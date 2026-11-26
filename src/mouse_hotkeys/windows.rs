@@ -1,7 +1,6 @@
 use std::cell::OnceCell;
 
 use global_hotkey::hotkey::Modifiers;
-use tao::event_loop::EventLoopProxy;
 use windows::Win32::Foundation::LPARAM;
 use windows::Win32::Foundation::LRESULT;
 use windows::Win32::Foundation::WPARAM;
@@ -34,15 +33,15 @@ use windows::Win32::UI::WindowsAndMessaging::XBUTTON2;
 
 use super::MouseButton;
 use super::MouseInput;
-use crate::events::AppEvent;
+use super::MouseSink;
 
 thread_local! {
-  static PROXY: OnceCell<EventLoopProxy<AppEvent>> = const { OnceCell::new() };
+  static SINK: OnceCell<MouseSink> = const { OnceCell::new() };
 }
 
-pub(super) fn listen(proxy: EventLoopProxy<AppEvent>, ready: impl FnOnce()) -> Result<(), String> {
-  PROXY.with(|current| {
-    let _ = current.set(proxy);
+pub(super) fn listen(sink: MouseSink, ready: impl FnOnce()) -> Result<(), String> {
+  SINK.with(|current| {
+    let _ = current.set(sink);
   });
   let hook = unsafe {
     GetModuleHandleW(None)
@@ -89,9 +88,9 @@ unsafe extern "system" fn mouse_event(code: i32, message: WPARAM, data: LPARAM) 
       _ => None,
     }
   {
-    PROXY.with(|proxy| {
-      if let Some(proxy) = proxy.get() {
-        let _ = proxy.send_event(AppEvent::MouseInput(input));
+    SINK.with(|sink| {
+      if let Some(sink) = sink.get() {
+        sink(input);
       }
     });
   }

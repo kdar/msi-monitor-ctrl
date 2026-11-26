@@ -28,7 +28,7 @@ unsafe impl Sync for WrappedEnigo {}
 
 #[derive(Clone)]
 pub struct AppState {
-  pub hotkeys: Arc<Mutex<HashMap<HotKey, Function>>>,
+  pub hotkeys: Arc<Mutex<HashMap<HotKey, (String, Function)>>>,
   pub mouse_hotkeys: Arc<Mutex<MouseHotkeys>>,
   pub hk_manager: Arc<Mutex<WrappedHotKeyManager>>,
   pub hotplug: Arc<Mutex<Option<Function>>>,

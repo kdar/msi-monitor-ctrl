@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
@@ -13,20 +14,23 @@ use global_hotkey::hotkey::HotKey;
 use mlua::ExternalError;
 use mlua::Function;
 use mlua::Lua;
+use mlua::Variadic;
 use mouse_position::mouse_position::Mouse as MousePos;
 use rfd::MessageButtons;
 use rfd::MessageDialog;
 use rfd::MessageLevel;
-use tao::event_loop::EventLoopProxy;
 
 use crate::device;
-use crate::events::AppEvent;
+use crate::mouse_hotkeys::MouseSink;
 use crate::state::AppState;
+
+pub type LuaPrintSink = Arc<dyn Fn(String) + Send + Sync>;
 
 pub fn register(
   lua: &Lua,
   state: AppState,
-  event_proxy: EventLoopProxy<AppEvent>,
+  mouse_sink: MouseSink,
+  print_sink: Option<LuaPrintSink>,
 ) -> Result<(), mlua::Error> {
   let device_open = lua.create_function(
     |_, (vendor_id, product_id): (u16, u16)| -> Result<device::MSIDevice, mlua::Error> {
@@ -43,6 +47,34 @@ pub fn register(
       Ok(connected)
     },
   )?;
+
+  let device_discover = lua.create_function(|lua, ()| -> Result<mlua::Table, mlua::Error> {
+    let probes = device::discover_monitors();
+    let result = lua.create_table()?;
+    for (idx, p) in probes.into_iter().enumerate() {
+      let row = lua.create_table()?;
+      row.set("vendor_id", p.vendor_id)?;
+      row.set("product_id", p.product_id)?;
+      row.set("product_name", p.product_name)?;
+      row.set("manufacturer", p.manufacturer)?;
+      row.set("model_id", p.model_id)?;
+      row.set("model_name", p.model_name)?;
+      row.set("fw_version", p.fw_version)?;
+      row.set("uart_version", p.uart_version)?;
+      row.set("panel_name", p.panel_name)?;
+      row.set("current_input", p.current_input)?;
+      row.set("current_input_label", p.current_input_label)?;
+      row.set("current_kvm", p.current_kvm)?;
+      row.set("current_kvm_label", p.current_kvm_label)?;
+      row.set("supported", p.supported)?;
+      row.set(
+        "supports_kvm",
+        p.capabilities.as_ref().is_some_and(|c| c.supports_kvm),
+      )?;
+      result.set(idx + 1, row)?;
+    }
+    Ok(result)
+  })?;
 
   let sleep_ms = lua.create_function(|_, duration: u64| -> Result<(), mlua::Error> {
     thread::sleep(Duration::from_millis(duration));
@@ -61,7 +93,7 @@ pub fn register(
         .map_err(mlua::ExternalError::into_lua_err)?;
 
       let mut hk = hotkeys_clone.lock().unwrap();
-      hk.insert(hotkey, callback);
+      hk.insert(hotkey, (keybind, callback));
       Ok(())
     },
   )?;
@@ -72,7 +104,7 @@ pub fn register(
       mouse_hotkeys
         .lock()
         .unwrap()
-        .register(binding, callback, &event_proxy)
+        .register(binding, callback, &mouse_sink)
         .map_err(mlua::Error::external)
     })?;
 
@@ -118,6 +150,7 @@ pub fn register(
       Ok(())
     })?;
 
+  let msgbox_print_sink = print_sink.clone();
   let msgbox = lua.create_function(
     move |_,
           (title, message, level, buttoncfg): (
@@ -127,6 +160,10 @@ pub fn register(
       HashMap<String, Vec<String>>,
     )|
           -> Result<(), mlua::Error> {
+      if let Some(sink) = &msgbox_print_sink {
+        sink(format!("[msgbox:{level}] {title}: {message}"));
+        return Ok(());
+      }
       let level = match level.to_lowercase().as_str() {
         "info" | "" => MessageLevel::Info,
         "warning" => MessageLevel::Warning,
@@ -866,6 +903,7 @@ pub fn register(
   let globals = lua.globals();
   globals.set("device_open", &device_open)?;
   globals.set("device_is_connected", &device_is_connected)?;
+  globals.set("device_discover", &device_discover)?;
   globals.set("msgbox", &msgbox)?;
   globals.set("sleep_ms", &sleep_ms)?;
   globals.set("register_hotkey", &register_hotkey)?;
@@ -883,6 +921,25 @@ pub fn register(
   globals.set("move_mouse", &move_mouse)?;
   globals.set("screen_size", &screen_size)?;
   globals.set("key", &key)?;
+
+  if let Some(sink) = print_sink {
+    let lua_print = lua.create_function(move |_, args: Variadic<mlua::Value>| {
+      let parts: Vec<String> = args
+        .into_iter()
+        .map(|v| match v {
+          mlua::Value::String(s) => s.to_string_lossy(),
+          mlua::Value::Nil => "nil".into(),
+          mlua::Value::Boolean(b) => b.to_string(),
+          mlua::Value::Integer(i) => i.to_string(),
+          mlua::Value::Number(n) => n.to_string(),
+          other => format!("{other:?}"),
+        })
+        .collect();
+      sink(parts.join("\t"));
+      Ok(())
+    })?;
+    globals.set("print", lua_print)?;
+  }
 
   Ok(())
 }
