@@ -26,3 +26,32 @@ fn probe_subcommand_parses_json_flag() {
     })
   );
 }
+
+#[test]
+fn commands_get_and_set_subcommands_parse() {
+  let cmds = Args::try_parse_from(["msi-monitor-ctrl", "commands", "--category", "oled"]).unwrap();
+  assert_eq!(
+    cmds.command,
+    Some(CliCommand::Commands {
+      category: Some("oled".into()),
+      json: false
+    })
+  );
+
+  let get = Args::try_parse_from(["msi-monitor-ctrl", "get", "brightness"]).unwrap();
+  assert_eq!(
+    get.command,
+    Some(CliCommand::Get {
+      feature: "brightness".into()
+    })
+  );
+
+  let set = Args::try_parse_from(["msi-monitor-ctrl", "set", "brightness", "80"]).unwrap();
+  assert_eq!(
+    set.command,
+    Some(CliCommand::Set {
+      feature: "brightness".into(),
+      value: 80
+    })
+  );
+}

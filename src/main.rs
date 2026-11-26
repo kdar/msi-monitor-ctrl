@@ -35,10 +35,10 @@ mod device;
 mod errors;
 mod events;
 mod gui;
-mod models;
 mod mouse_hotkeys;
 mod runtime;
 mod state;
+use device::commands;
 use state::AppState;
 
 // Returns "n", "s", "w", "e", "ne", "nw", "se", "sw" if the mouse is at a
@@ -97,6 +97,27 @@ enum CliCommand {
     /// Output machine-readable JSON instead of a human-readable summary.
     #[arg(long)]
     json: bool,
+  },
+  /// List all supported MSI monitor UART commands.
+  Commands {
+    /// Optional category filter (e.g. display, kvm, oled, power, audio, gaming, osd, info).
+    #[arg(long)]
+    category: Option<String>,
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+  },
+  /// Read any feature from the first connected MSI monitor (e.g. `get brightness`).
+  Get {
+    /// Command name (run `commands` to list all).
+    feature: String,
+  },
+  /// Write any feature on the first connected MSI monitor (e.g. `set brightness 80`).
+  Set {
+    /// Command name (run `commands` to list all).
+    feature: String,
+    /// Numeric value to write.
+    value: u32,
   },
 }
 
@@ -235,6 +256,28 @@ impl mlua::UserData for device::MSIDevice {
           .map_err(mlua::ExternalError::into_lua_err)
       },
     );
+
+    methods.add_method_mut(
+      "get",
+      |lua, this, feature: String| -> Result<mlua::Value, mlua::Error> {
+        match this
+          .get_feature(&feature)
+          .map_err(mlua::ExternalError::into_lua_err)?
+        {
+          commands::CommandValue::Int(v) => Ok(mlua::Value::Integer(i64::from(v))),
+          commands::CommandValue::Text(s) => Ok(mlua::Value::String(lua.create_string(&s)?)),
+        }
+      },
+    );
+
+    methods.add_method_mut(
+      "set",
+      |_, this, (feature, value): (String, u32)| -> Result<(), mlua::Error> {
+        this
+          .set_feature(&feature, value)
+          .map_err(mlua::ExternalError::into_lua_err)
+      },
+    );
   }
 }
 
@@ -365,6 +408,82 @@ fn run_cli_script(cmd: &str) -> Result<(), Box<StdError>> {
   Ok(())
 }
 
+fn run_commands(category: Option<String>, json: bool) -> Result<(), Box<StdError>> {
+  let filter = category.map(|c| c.to_ascii_lowercase());
+  let list: Vec<_> = commands::COMMANDS
+    .iter()
+    .filter(|cmd| {
+      filter.as_ref().is_none_or(|f| {
+        cmd.category.label().to_ascii_lowercase().contains(f)
+          || cmd.name.contains(f.as_str())
+      })
+    })
+    .collect();
+
+  if json {
+    #[derive(serde::Serialize)]
+    struct Row<'a> {
+      name: &'a str,
+      label: &'a str,
+      category: &'a str,
+      readable: bool,
+      writable: bool,
+    }
+    let rows: Vec<_> = list
+      .iter()
+      .map(|c| Row {
+        name: c.name,
+        label: c.label,
+        category: c.category.label(),
+        readable: c.is_readable(),
+        writable: c.is_writable(),
+      })
+      .collect();
+    println!("{}", serde_json::to_string_pretty(&rows)?);
+    return Ok(());
+  }
+
+  for cmd in list {
+    let rw = match (cmd.is_readable(), cmd.is_writable()) {
+      (true, true) => "RW",
+      (true, false) => "R ",
+      (false, true) => " W",
+      (false, false) => "  ",
+    };
+    println!(
+      "{:<36} [{}]  {:<15}  {}",
+      cmd.name,
+      rw,
+      cmd.category.label(),
+      cmd.label
+    );
+  }
+  Ok(())
+}
+
+fn open_first_msi_monitor() -> Result<device::MSIDevice, Box<StdError>> {
+  let usb = device::list_usb_devices()?;
+  let mon = usb
+    .into_iter()
+    .find(|d| d.is_known_msi)
+    .ok_or("No supported MSI USB monitor detected")?;
+  device::MSIDevice::open(mon.vendor_id, mon.product_id)
+}
+
+fn run_get(feature: &str) -> Result<(), Box<StdError>> {
+  let mut dev = open_first_msi_monitor()?;
+  let value = dev.get_feature(feature)?;
+  println!("{value}");
+  Ok(())
+}
+
+fn run_set(feature: &str, value: u32) -> Result<(), Box<StdError>> {
+  let mut dev = open_first_msi_monitor()?;
+  dev.set_feature(feature, value)?;
+  println!("Set {feature} = {value}");
+  Ok(())
+}
+
 fn run() -> Result<(), Box<StdError>> {
   let args = Args::for_launch()?;
 
@@ -389,6 +508,17 @@ fn run() -> Result<(), Box<StdError>> {
     Some(CliCommand::Probe {
       json,
     }) => run_probe(json),
+    Some(CliCommand::Commands {
+      category,
+      json,
+    }) => run_commands(category, json),
+    Some(CliCommand::Get {
+      feature,
+    }) => run_get(&feature),
+    Some(CliCommand::Set {
+      feature,
+      value,
+    }) => run_set(&feature, value),
     None => match args.cmd {
       Some(cmd) => run_cli_script(&cmd),
       None => gui::run_gui(),

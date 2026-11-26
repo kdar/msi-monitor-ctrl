@@ -1,3 +1,6 @@
+pub mod commands;
+pub mod models;
+
 use std::thread;
 use std::time::Duration;
 
@@ -13,8 +16,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::errors::StdError;
-use crate::models;
-use crate::models::ModelCapabilities;
+use self::models::ModelCapabilities;
 
 // This is the monitor index which I think increments
 // when you have multiple of these monitors.
@@ -197,6 +199,51 @@ impl MSIDevice {
     let packet = make_packet(&[INDEX, 0x35, 0x38, 0x30, 0x30, 0x35, 0x30, 0x30, 0x0d]);
     let (_, value) = self.get_uart_cmd(packet)?;
     Ok(value)
+  }
+
+  pub(crate) fn get_command(
+    &mut self,
+    spec: &commands::CommandSpec,
+  ) -> Result<commands::CommandValue, Box<StdError>> {
+    let packet = commands::build_get_packet(spec)?;
+    let buf = self.get_uart_raw(packet)?;
+    Ok(commands::parse_get_response(spec, &buf)?)
+  }
+
+  pub(crate) fn set_command(
+    &mut self,
+    spec: &commands::CommandSpec,
+    value: u32,
+  ) -> Result<(), Box<StdError>> {
+    let packet = commands::build_set_packet(spec, value)?;
+    let timeout = Duration::from_secs(1);
+    self
+      .device_handle
+      .write_interrupt(self.out_endpoint.address, &packet, timeout)?;
+
+    let mut buf = [0x00; 64];
+    for _ in 0..5 {
+      self
+        .device_handle
+        .read_interrupt(self.in_endpoint.address, &mut buf, Duration::from_millis(1))
+        .ok();
+    }
+    Ok(())
+  }
+
+  pub(crate) fn get_feature(
+    &mut self,
+    name: &str,
+  ) -> Result<commands::CommandValue, Box<StdError>> {
+    let spec = commands::find_command(name)
+      .ok_or_else(|| format!("unknown monitor command '{name}'"))?;
+    self.get_command(spec)
+  }
+
+  pub(crate) fn set_feature(&mut self, name: &str, value: u32) -> Result<(), Box<StdError>> {
+    let spec = commands::find_command(name)
+      .ok_or_else(|| format!("unknown monitor command '{name}'"))?;
+    self.set_command(spec, value)
   }
 
   // pub(crate) fn set_volume(&mut self, level: u8) -> Result<(), Box<StdError>> {

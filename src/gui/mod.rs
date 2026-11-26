@@ -39,7 +39,8 @@ use tray::TrayController;
 use crate::device;
 use crate::device::MonitorProbe;
 use crate::device::UsbDeviceSummary;
-use crate::models;
+use crate::device::commands;
+use crate::device::models;
 use crate::runtime::LogEntry;
 use crate::runtime::LogKind;
 use crate::runtime::RuntimeHandle;
@@ -76,6 +77,7 @@ struct AsyncResults {
   usb_devices: Option<Vec<UsbDeviceSummary>>,
   status_banner: Option<String>,
   watch_update: Option<(u32, Option<u32>)>,
+  feature_read: Option<(&'static str, String)>,
 }
 
 struct MonitorApp {
@@ -93,6 +95,8 @@ struct MonitorApp {
   watching_osd: bool,
   watch_history: Vec<String>,
   last_watched: Option<(u32, Option<u32>)>,
+  command_category: commands::CommandCategory,
+  feature_values: std::collections::BTreeMap<&'static str, String>,
   record_mode: RecordMode,
   recorded_binding: Option<(String, bool)>, // (binding_str, is_mouse)
   status_banner: Option<String>,
@@ -118,6 +122,7 @@ impl MonitorApp {
       usb_devices: None,
       status_banner: None,
       watch_update: None,
+      feature_read: None,
     }));
 
     let theme_names = theme::names(cx);
@@ -180,6 +185,8 @@ impl MonitorApp {
       watching_osd: false,
       watch_history: Vec::new(),
       last_watched: None,
+      command_category: commands::CommandCategory::Display,
+      feature_values: std::collections::BTreeMap::new(),
       record_mode: RecordMode::None,
       recorded_binding: None,
       status_banner: None,
@@ -269,6 +276,10 @@ impl MonitorApp {
             }
             if let Some(banner) = res.status_banner.take() {
               app.status_banner = Some(banner);
+              dirty = true;
+            }
+            if let Some((name, val)) = res.feature_read.take() {
+              app.feature_values.insert(name, val);
               dirty = true;
             }
             if let Some((input, kvm)) = res.watch_update.take() {
@@ -395,15 +406,44 @@ impl MonitorApp {
     });
   }
 
+  fn read_feature(&mut self, spec: &'static commands::CommandSpec) {
+    let Some(mon) = self.monitors.first() else {
+      self.status_banner = Some("No connected MSI monitor to query.".into());
+      return;
+    };
+    let vid = mon.vendor_id;
+    let pid = mon.product_id;
+    let results = Arc::clone(&self.async_results);
+    let runtime = self.runtime.clone();
+    std::thread::spawn(move || {
+      let text = match device::MSIDevice::open(vid, pid).and_then(|mut d| d.get_command(spec)) {
+        Ok(val) => {
+          runtime.push_log(LogKind::Event, format!("Read {} = {val}", spec.name));
+          val.to_string()
+        },
+        Err(err) => {
+          runtime.push_log(LogKind::Error, format!("Read {} failed: {err}", spec.name));
+          format!("err: {err}")
+        },
+      };
+      results.lock().unwrap().feature_read = Some((spec.name, text));
+    });
+  }
+
   fn open_script_in_editor(&mut self) {
     let Some(path) = &self.prefs.script_path else {
       self.status_banner = Some("No Lua script selected yet — pick one in Settings.".into());
       return;
     };
     #[cfg(target_os = "windows")]
-    let res = Command::new("cmd")
-      .args(["/C", "start", "", &path.to_string_lossy()])
-      .spawn();
+    let res = {
+      use std::os::windows::process::CommandExt;
+      const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+      Command::new("cmd")
+        .args(["/C", "start", "", &path.to_string_lossy()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    };
     #[cfg(target_os = "macos")]
     let res = Command::new("open").arg(path).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1327,12 +1367,137 @@ impl MonitorApp {
       usb_card = usb_card.child(list);
     }
 
+    // 4. Full UART Command Explorer
+    let mut cat_pills = div().flex().flex_wrap().gap_1p5();
+    for &cat in commands::CommandCategory::ALL {
+      let active = self.command_category == cat;
+      let btn = Button::new(SharedString::from(format!("cmd-cat-{}", cat.label())))
+        .small()
+        .label(cat.label())
+        .on_click(cx.listener(move |this, _, _, cx| {
+          this.command_category = cat;
+          cx.notify();
+        }));
+      cat_pills = cat_pills.child(if active { btn.primary() } else { btn.ghost() });
+    }
+
+    let mut cmd_rows = div().flex().flex_col().gap_1();
+    for spec in commands::COMMANDS
+      .iter()
+      .filter(|c| c.category == self.command_category)
+    {
+      let rw = match (spec.is_readable(), spec.is_writable()) {
+        (true, true) => "RW",
+        (true, false) => "R",
+        (false, true) => "W",
+        (false, false) => "—",
+      };
+      let current_val = self.feature_values.get(spec.name).cloned();
+      let lua_snippet = if spec.is_writable() {
+        format!(r#"dev:set("{}", 0)"#, spec.name)
+      } else {
+        format!(r#"dev:get("{}")"#, spec.name)
+      };
+
+      let mut actions = div().flex().items_center().gap_1p5();
+      if let Some(val) = current_val {
+        actions = actions.child(
+          div()
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .bg(theme.muted)
+            .font_family("Consolas")
+            .text_size(px(11.0))
+            .child(val),
+        );
+      }
+      if spec.is_readable() {
+        actions = actions.child(
+          Button::new(SharedString::from(format!("cmd-read-{}", spec.name)))
+            .ghost()
+            .small()
+            .label("Read")
+            .on_click(cx.listener(move |this, _, _, cx| {
+              this.read_feature(spec);
+              cx.notify();
+            })),
+        );
+      }
+      actions = actions.child(
+        Button::new(SharedString::from(format!("cmd-copy-{}", spec.name)))
+          .ghost()
+          .small()
+          .label("Copy Lua")
+          .on_click(cx.listener(move |this, _, _, cx| {
+            this.copy_text(lua_snippet.clone(), spec.name, cx);
+          })),
+      );
+
+      cmd_rows = cmd_rows.child(
+        div()
+          .px_3()
+          .py_2()
+          .rounded_md()
+          .bg(theme.background)
+          .border_1()
+          .border_color(theme.border)
+          .flex()
+          .flex_wrap()
+          .items_center()
+          .justify_between()
+          .gap_2()
+          .child(
+            div()
+              .flex()
+              .items_center()
+              .gap_2()
+              .child(
+                div()
+                  .px_1p5()
+                  .py_0p5()
+                  .rounded_sm()
+                  .bg(theme.muted)
+                  .font_family("Consolas")
+                  .text_size(px(10.0))
+                  .child(rw),
+              )
+              .child(div().text_size(px(12.0)).font_medium().child(spec.label))
+              .child(
+                div()
+                  .font_family("Consolas")
+                  .text_size(px(11.0))
+                  .text_color(theme.muted_foreground)
+                  .child(spec.name),
+              ),
+          )
+          .child(actions),
+      );
+    }
+
+    let feature_card = self
+      .card(cx)
+      .child(Self::section_title(
+        IconName::Settings,
+        "Monitor command table (134 commands)",
+        cx,
+      ))
+      .child(
+        div()
+          .text_size(px(12.0))
+          .text_color(theme.muted_foreground)
+          .child("Query any MSI UART command live with Read, or copy the Lua call for dev:get(...) / dev:set(...)."),
+      )
+      .child(cat_pills)
+      .child(cmd_rows);
+
     div()
       .w_full()
       .flex()
       .flex_col()
       .gap_4()
       .child(prober_card)
+      .child(feature_card)
       .child(recorder_card)
       .child(usb_card)
   }

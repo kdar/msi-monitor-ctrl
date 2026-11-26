@@ -293,4 +293,5 @@ pub fn kvm_label(caps: Option<&ModelCapabilities>, value: u32) -> String {
 }
 
 #[cfg(test)]
+#[path = "models_tests.rs"]
 mod tests;

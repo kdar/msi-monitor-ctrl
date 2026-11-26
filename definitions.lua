@@ -149,6 +149,30 @@ function Device:get_fw_version() end
 ---@return integer
 function Device:get_uart_version() end
 
+---@class MonitorCommandInfo
+---@field name string
+---@field label string
+---@field category string
+---@field readable boolean
+---@field writable boolean
+
+---List all MSI monitor UART commands supported by the command table.
+---@return MonitorCommandInfo[]
+function device_commands() end
+
 ---@param self self
 ---@return string
 function Device:get_panel_name() end
+
+---Read any monitor feature by command name (e.g. "brightness", "display_hdr", "type_cpd_charge", "pixel_shift").
+---@param self self
+---@param feature string
+---@return integer|string
+function Device:get(feature) end
+
+---Write any monitor feature by command name (e.g. dev:set("brightness", 80)).
+---@param self self
+---@param feature string
+---@param value integer
+---@return nil
+function Device:set(feature, value) end

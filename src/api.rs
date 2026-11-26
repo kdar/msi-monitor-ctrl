@@ -900,10 +900,25 @@ pub fn register(
     Ok(())
   })?;
 
+  let device_commands = lua.create_function(|lua, ()| -> Result<mlua::Table, mlua::Error> {
+    let result = lua.create_table()?;
+    for (idx, cmd) in crate::device::commands::COMMANDS.iter().enumerate() {
+      let row = lua.create_table()?;
+      row.set("name", cmd.name)?;
+      row.set("label", cmd.label)?;
+      row.set("category", cmd.category.label())?;
+      row.set("readable", cmd.is_readable())?;
+      row.set("writable", cmd.is_writable())?;
+      result.set(idx + 1, row)?;
+    }
+    Ok(result)
+  })?;
+
   let globals = lua.globals();
   globals.set("device_open", &device_open)?;
   globals.set("device_is_connected", &device_is_connected)?;
   globals.set("device_discover", &device_discover)?;
+  globals.set("device_commands", &device_commands)?;
   globals.set("msgbox", &msgbox)?;
   globals.set("sleep_ms", &sleep_ms)?;
   globals.set("register_hotkey", &register_hotkey)?;
