@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
@@ -10,7 +10,6 @@ use enigo::Direction;
 use enigo::Key;
 use enigo::Keyboard;
 use enigo::Mouse;
-use global_hotkey::hotkey::HotKey;
 use mlua::ExternalError;
 use mlua::Function;
 use mlua::Lua;
@@ -20,17 +19,18 @@ use rfd::MessageButtons;
 use rfd::MessageDialog;
 use rfd::MessageLevel;
 
+use super::PrintSink;
+use super::callback;
 use crate::device;
 use crate::mouse_hotkeys::MouseSink;
 use crate::state::AppState;
 
-pub type LuaPrintSink = Arc<dyn Fn(String) + Send + Sync>;
-
-pub fn register(
+pub(super) fn register(
   lua: &Lua,
   state: AppState,
   mouse_sink: MouseSink,
-  print_sink: Option<LuaPrintSink>,
+  print_sink: Option<PrintSink>,
+  run_loop: Arc<AtomicBool>,
 ) -> Result<(), mlua::Error> {
   let device_open = lua.create_function(
     |_, (vendor_id, product_id): (u16, u16)| -> Result<device::MSIDevice, mlua::Error> {
@@ -81,74 +81,53 @@ pub fn register(
     Ok(())
   })?;
 
-  let hotkeys_clone = state.hotkeys.clone();
-  let register_hotkey = lua.create_function(
-    move |_, (keybind, callback): (String, Function)| -> Result<(), mlua::Error> {
-      let hotkey = HotKey::from_str(&keybind).map_err(mlua::ExternalError::into_lua_err)?;
-
-      let hk_manager_lock = state.hk_manager.lock().unwrap();
-      hk_manager_lock
-        .0
-        .register(hotkey)
-        .map_err(mlua::ExternalError::into_lua_err)?;
-
-      let mut hk = hotkeys_clone.lock().unwrap();
-      hk.insert(hotkey, (keybind, callback));
-      Ok(())
-    },
-  )?;
+  let hotkey_state = state.clone();
+  let register_hotkey =
+    lua.create_function(move |_, (keybind, function): (String, Function)| {
+      hotkey_state
+        .register_hotkey(keybind, callback(function))
+        .map_err(mlua::Error::external)
+    })?;
 
   let mouse_hotkeys = state.mouse_hotkeys.clone();
   let register_mouse_hotkey =
-    lua.create_function(move |_, (binding, callback): (String, Function)| {
+    lua.create_function(move |_, (binding, function): (String, Function)| {
       mouse_hotkeys
         .lock()
         .unwrap()
-        .register(binding, callback, &mouse_sink)
+        .register(binding, callback(function), &mouse_sink)
         .map_err(mlua::Error::external)
     })?;
 
   let hotplug_clone = state.hotplug.clone();
   let register_hotplug =
-    lua.create_function(move |_, callback: Function| -> Result<(), mlua::Error> {
+    lua.create_function(move |_, function: Function| -> Result<(), mlua::Error> {
       let mut hp = hotplug_clone.lock().unwrap();
-      *hp = Some(callback);
+      *hp = Some(callback(function));
       Ok(())
     })?;
 
   let screen_edge_clone = state.screen_edge.clone();
   let register_screen_edge =
-    lua.create_function(move |_, callback: Function| -> Result<(), mlua::Error> {
+    lua.create_function(move |_, function: Function| -> Result<(), mlua::Error> {
       let mut se = screen_edge_clone.lock().unwrap();
-      *se = Some(callback);
+      *se = Some(callback(function));
       Ok(())
     })?;
 
-  let interval_callbacks_clone = state.interval_callbacks.clone();
-  let register_interval = lua.create_function(
-    move |_,
-          (lo_interval, hi_interval, callback): (u64, u64, Function)|
-          -> Result<usize, mlua::Error> {
-      if lo_interval > hi_interval {
-        return Err(mlua::Error::external("lo_interval must be <= hi_interval"));
-      }
-
-      let mut ic = interval_callbacks_clone.lock().unwrap();
-      let id = crate::state::get_interval_id();
-      let interval = rand::random_range(lo_interval..=hi_interval);
-      let next = std::time::Instant::now() + Duration::from_millis(interval);
-      ic.insert(id, (callback, (lo_interval, hi_interval), next));
-      Ok(id)
-    },
-  )?;
-
-  let interval_callbacks_clone = state.interval_callbacks.clone();
-  let unregister_interval =
-    lua.create_function(move |_, id: usize| -> Result<(), mlua::Error> {
-      let mut ic = interval_callbacks_clone.lock().unwrap();
-      ic.remove(&id);
-      Ok(())
+  let intervals = Arc::clone(&state.intervals);
+  let register_interval =
+    lua.create_function(move |_, (min_ms, max_ms, function): (u64, u64, Function)| {
+      intervals
+        .register(min_ms, max_ms, callback(function))
+        .map_err(mlua::Error::external)
     })?;
+
+  let intervals = Arc::clone(&state.intervals);
+  let unregister_interval = lua.create_function(move |_, id: usize| {
+    intervals.remove(id);
+    Ok(())
+  })?;
 
   let msgbox_print_sink = print_sink.clone();
   let msgbox = lua.create_function(
@@ -896,7 +875,7 @@ pub fn register(
   )?;
 
   let main_loop = lua.create_function(move |_, ()| -> Result<(), mlua::Error> {
-    crate::state::DO_MAIN_LOOP.swap(true, Ordering::Relaxed);
+    run_loop.store(true, Ordering::Relaxed);
     Ok(())
   })?;
 
@@ -941,13 +920,15 @@ pub fn register(
     let lua_print = lua.create_function(move |_, args: Variadic<mlua::Value>| {
       let parts: Vec<String> = args
         .into_iter()
-        .map(|v| match v {
-          mlua::Value::String(s) => s.to_string_lossy(),
-          mlua::Value::Nil => "nil".into(),
-          mlua::Value::Boolean(b) => b.to_string(),
-          mlua::Value::Integer(i) => i.to_string(),
-          mlua::Value::Number(n) => n.to_string(),
-          other => format!("{other:?}"),
+        .map(|v| {
+          match v {
+            mlua::Value::String(s) => s.to_string_lossy(),
+            mlua::Value::Nil => "nil".into(),
+            mlua::Value::Boolean(b) => b.to_string(),
+            mlua::Value::Integer(i) => i.to_string(),
+            mlua::Value::Number(n) => n.to_string(),
+            other => format!("{other:?}"),
+          }
         })
         .collect();
       sink(parts.join("\t"));

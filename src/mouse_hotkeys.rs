@@ -4,7 +4,8 @@ use std::sync::mpsc;
 use std::thread;
 
 use global_hotkey::hotkey::Modifiers;
-use mlua::Function;
+
+use crate::scripting::Callback;
 
 pub type MouseSink = Arc<dyn Fn(MouseInput) + Send + Sync>;
 
@@ -77,7 +78,7 @@ pub enum MouseInput {
 
 #[derive(Default)]
 pub struct MouseHotkeys {
-  bindings: HashMap<MouseHotkey, (String, Function)>,
+  bindings: HashMap<MouseHotkey, (String, Callback<String>)>,
   pressed: HashMap<MouseButton, Option<MouseHotkey>>,
   listener_started: bool,
 }
@@ -86,7 +87,7 @@ impl MouseHotkeys {
   pub fn register(
     &mut self,
     name: String,
-    callback: Function,
+    callback: Callback<String>,
     sink: &MouseSink,
   ) -> Result<(), String> {
     let hotkey = MouseHotkey::parse(&name)?;
@@ -112,7 +113,7 @@ impl MouseHotkeys {
     names
   }
 
-  pub fn on_input(&mut self, input: MouseInput) -> Option<(String, Function)> {
+  pub fn on_input(&mut self, input: MouseInput) -> Option<(String, Callback<String>)> {
     match input {
       MouseInput::Pressed(button, modifiers) => {
         let hotkey = MouseHotkey {

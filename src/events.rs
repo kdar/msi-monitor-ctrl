@@ -1,4 +1,3 @@
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -9,7 +8,6 @@ use enigo::Key;
 use enigo::Keyboard;
 use global_hotkey::GlobalHotKeyEvent;
 use global_hotkey::HotKeyState;
-use mlua::Lua;
 use mouse_position::mouse_position::Mouse as MousePos;
 use nusb::hotplug::HotplugEvent;
 use tao::event::Event;
@@ -59,133 +57,115 @@ fn wait_for_next_check(next_interval: Option<Instant>, next_edge: Option<Instant
     .map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
 }
 
-pub fn run_loop(
-  event_loop: EventLoop<AppEvent>,
-  _lua: Lua,
-  state: AppState,
-) -> Result<(), mlua::Error> {
-  if crate::state::DO_MAIN_LOOP.load(Ordering::Relaxed) {
-    event!(Level::INFO, "starting main loop");
-    let hotkeys_clone = state.hotkeys.clone();
-    let hotplug_clone = state.hotplug.clone();
-    let devices_clone = state.devices.clone();
-    let interval_callbacks_clone = state.interval_callbacks.clone();
-    let screen_edge_clone = state.screen_edge.clone();
-    let mut last_screen_edge: Option<&'static str> = None;
-    let mut last_edge_check = Instant::now();
-    let mut cached_displays: Vec<DisplayInfo> = Vec::new();
-    let mut last_displays_refresh: Option<Instant> = None;
-    event_loop.run(move |event, _, control_flow| {
-      if let Event::MainEventsCleared = event {
-        if screen_edge_clone.lock().unwrap().is_some()
-          && last_edge_check.elapsed() >= SCREEN_EDGE_INTERVAL
-        {
-          last_edge_check = Instant::now();
+pub fn run_loop(event_loop: EventLoop<AppEvent>, state: AppState) {
+  event!(Level::INFO, "starting main loop");
+  let mut last_screen_edge: Option<&'static str> = None;
+  let mut last_edge_check = Instant::now();
+  let mut cached_displays: Vec<DisplayInfo> = Vec::new();
+  let mut last_displays_refresh: Option<Instant> = None;
+  event_loop.run(move |event, _, control_flow| {
+    if let Event::MainEventsCleared = event {
+      if state.screen_edge.lock().unwrap().is_some()
+        && last_edge_check.elapsed() >= SCREEN_EDGE_INTERVAL
+      {
+        last_edge_check = Instant::now();
 
-          let needs_refresh =
-            last_displays_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-          if needs_refresh {
-            if let Ok(d) = DisplayInfo::all() {
-              cached_displays = d;
-            }
-            last_displays_refresh = Some(Instant::now());
+        let needs_refresh =
+          last_displays_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        if needs_refresh {
+          if let Ok(d) = DisplayInfo::all() {
+            cached_displays = d;
           }
-
-          let edge = match MousePos::get_mouse_position() {
-            MousePos::Position {
-              x,
-              y,
-            } => find_screen_edge(&cached_displays, x, y),
-            MousePos::Error => None,
-          };
-          if edge != last_screen_edge {
-            if let Some(e) = edge
-              && let Some(cb) = screen_edge_clone.lock().unwrap().as_ref()
-              && let Err(err) = cb.call::<()>((e,))
-            {
-              event!(Level::ERROR, "screen_edge callback: {}", err);
-            }
-            last_screen_edge = edge;
-          }
+          last_displays_refresh = Some(Instant::now());
         }
 
-        let mut next_interval = None;
-        if let Ok(mut ic) = interval_callbacks_clone.lock() {
-          for (callback, (lo, hi), deadline) in ic.values_mut() {
-            if Instant::now() >= *deadline {
-              if let Err(err) = callback.call::<()>(()) {
-                event!(Level::ERROR, "interval callback: {}", err);
-              }
-              let interval = rand::random_range(*lo..=*hi);
-              *deadline = Instant::now() + Duration::from_millis(interval);
-            }
-            next_interval =
-              Some(next_interval.map_or(*deadline, |next: Instant| next.min(*deadline)));
+        let edge = match MousePos::get_mouse_position() {
+          MousePos::Position {
+            x,
+            y,
+          } => find_screen_edge(&cached_displays, x, y),
+          MousePos::Error => None,
+        };
+        if edge != last_screen_edge {
+          let callback = state.screen_edge.lock().unwrap().clone();
+          if let Some(e) = edge
+            && let Some(cb) = callback
+            && let Err(err) = cb(e)
+          {
+            event!(Level::ERROR, "screen_edge callback: {}", err);
           }
+          last_screen_edge = edge;
         }
+      }
 
-        let next_edge_check = screen_edge_clone
+      let next_interval = state.intervals.poll(|err| {
+        event!(Level::ERROR, "interval callback: {}", err);
+      });
+
+      let next_edge_check = state
+        .screen_edge
+        .lock()
+        .unwrap()
+        .is_some()
+        .then_some(last_edge_check + SCREEN_EDGE_INTERVAL);
+      *control_flow = wait_for_next_check(next_interval, next_edge_check);
+    } else if let Event::UserEvent(AppEvent::Hotkey(hk_event)) = event {
+      if hk_event.state == HotKeyState::Released {
+        let binding = state
+          .hotkeys
           .lock()
           .unwrap()
-          .is_some()
-          .then_some(last_edge_check + SCREEN_EDGE_INTERVAL);
-        *control_flow = wait_for_next_check(next_interval, next_edge_check);
-      } else if let Event::UserEvent(AppEvent::Hotkey(hk_event)) = event {
-        let hk = hotkeys_clone.lock().unwrap();
-        for (hk, (_, callback)) in hk.iter() {
-          if hk.id() == hk_event.id()
-            && hk_event.state == HotKeyState::Released
-            && let Err(err) = callback.call::<()>((hk.to_string(),))
-          {
-            event!(Level::ERROR, "hotkey callback: {}", err);
-          }
-        }
-      } else if let Event::UserEvent(AppEvent::MouseInput(input)) = event {
-        let binding = state.mouse_hotkeys.lock().unwrap().on_input(input);
-        if let Some((name, callback)) = binding
-          && let Err(err) = callback.call::<()>(name)
+          .iter()
+          .find(|(key, _)| key.id() == hk_event.id())
+          .map(|(key, (_, callback))| (key.to_string(), callback.clone()));
+        if let Some((key, callback)) = binding
+          && let Err(err) = callback(key)
         {
-          event!(Level::ERROR, "mouse hotkey callback: {}", err);
+          event!(Level::ERROR, "hotkey callback: {}", err);
         }
-      } else if let Event::UserEvent(AppEvent::Hotplug(hotplug_event)) = event {
-        let hp = hotplug_clone.lock().unwrap();
-        if let HotplugEvent::Connected(_) = hotplug_event {
-          // When we connect again, make sure all our modifier keys are not pressed down.
-          let device_state = device_query::DeviceState::new();
-          let keys = device_state.get_keys();
-          let mut enigo = state.enigo.lock().unwrap();
-          for (dq_key, enigo_key) in MODIFIER_RELEASES {
-            if keys.contains(dq_key)
-              && let Err(e) = enigo.0.key(*enigo_key, Direction::Release)
-            {
-              event!(Level::ERROR, "simulate key release {:?}: {}", enigo_key, e);
-            }
+      }
+    } else if let Event::UserEvent(AppEvent::MouseInput(input)) = event {
+      let binding = state.mouse_hotkeys.lock().unwrap().on_input(input);
+      if let Some((name, callback)) = binding
+        && let Err(err) = callback(name)
+      {
+        event!(Level::ERROR, "mouse hotkey callback: {}", err);
+      }
+    } else if let Event::UserEvent(AppEvent::Hotplug(hotplug_event)) = event {
+      let hotplug = state.hotplug.lock().unwrap().clone();
+      if let HotplugEvent::Connected(_) = hotplug_event {
+        // When we connect again, make sure all our modifier keys are not pressed down.
+        let device_state = device_query::DeviceState::new();
+        let keys = device_state.get_keys();
+        let mut enigo = state.enigo.lock().unwrap();
+        for (dq_key, enigo_key) in MODIFIER_RELEASES {
+          if keys.contains(dq_key)
+            && let Err(e) = enigo.0.key(*enigo_key, Direction::Release)
+          {
+            event!(Level::ERROR, "simulate key release {:?}: {}", enigo_key, e);
           }
         }
-
-        if let Some(cb) = hp.clone() {
-          match hotplug_event {
-            HotplugEvent::Connected(d) => {
-              if let Err(err) = cb.call::<()>(("connected", d.vendor_id(), d.product_id())) {
-                event!(Level::ERROR, "hotplug connected callback: {}", err);
-              }
-              let mut devices = devices_clone.lock().unwrap();
-              devices.insert(d.id(), d);
-            },
-            HotplugEvent::Disconnected(id) => {
-              let mut devices = devices_clone.lock().unwrap();
-              if let Some(d) = devices.get(&id) {
-                if let Err(err) = cb.call::<()>(("disconnected", d.vendor_id(), d.product_id())) {
-                  event!(Level::ERROR, "hotplug disconnected callback: {}", err);
-                }
-                devices.remove(&id);
-              }
-            },
-          };
-        };
       }
-    });
-  }
 
-  Ok(())
+      if let Some(cb) = hotplug {
+        match hotplug_event {
+          HotplugEvent::Connected(d) => {
+            if let Err(err) = cb(("connected", d.vendor_id(), d.product_id())) {
+              event!(Level::ERROR, "hotplug connected callback: {}", err);
+            }
+            let mut devices = state.devices.lock().unwrap();
+            devices.insert(d.id(), d);
+          },
+          HotplugEvent::Disconnected(id) => {
+            let device = state.devices.lock().unwrap().remove(&id);
+            if let Some(d) = device {
+              if let Err(err) = cb(("disconnected", d.vendor_id(), d.product_id())) {
+                event!(Level::ERROR, "hotplug disconnected callback: {}", err);
+              }
+            }
+          },
+        };
+      };
+    }
+  });
 }

@@ -1,5 +1,6 @@
+use std::sync::Arc;
+
 use global_hotkey::hotkey::Modifiers;
-use mlua::Lua;
 
 use super::MouseButton;
 use super::MouseHotkey;
@@ -37,13 +38,18 @@ fn rejects_ambiguous_or_invalid_bindings() {
 
 #[test]
 fn a_matching_press_fires_once_when_that_button_is_released() {
-  let lua = Lua::new();
   let mut mouse = MouseHotkeys::default();
   let binding = "ctrl+MouseBack";
-  let callback = lua.create_function(|_, arg: String| Ok(arg)).unwrap();
+
   mouse.bindings.insert(
     MouseHotkey::parse(binding).unwrap(),
-    (binding.into(), callback),
+    (
+      binding.into(),
+      Arc::new(move |name| {
+        assert_eq!(name, binding);
+        Ok(())
+      }),
+    ),
   );
 
   let press = |modifiers| MouseInput::Pressed(MouseButton::Back, modifiers);
@@ -63,19 +69,24 @@ fn a_matching_press_fires_once_when_that_button_is_released() {
       .is_none()
   );
   let (name, callback) = mouse.on_input(release()).unwrap();
-  assert_eq!(callback.call::<String>(name).unwrap(), binding);
+  callback(name).unwrap();
   assert!(mouse.on_input(release()).is_none());
 }
 
 #[test]
 fn a_new_press_replaces_stale_state_from_a_missed_release() {
-  let lua = Lua::new();
   let mut mouse = MouseHotkeys::default();
   let binding = "ctrl+MouseBack";
-  let callback = lua.create_function(|_, arg: String| Ok(arg)).unwrap();
+
   mouse.bindings.insert(
     MouseHotkey::parse(binding).unwrap(),
-    (binding.into(), callback),
+    (
+      binding.into(),
+      Arc::new(move |name| {
+        assert_eq!(name, binding);
+        Ok(())
+      }),
+    ),
   );
 
   let press = |modifiers| MouseInput::Pressed(MouseButton::Back, modifiers);
@@ -90,5 +101,5 @@ fn a_new_press_replaces_stale_state_from_a_missed_release() {
   assert!(mouse.on_input(press(Modifiers::empty())).is_none());
   assert!(mouse.on_input(press(Modifiers::CONTROL)).is_none());
   let (name, callback) = mouse.on_input(release()).unwrap();
-  assert_eq!(callback.call::<String>(name).unwrap(), binding);
+  callback(name).unwrap();
 }

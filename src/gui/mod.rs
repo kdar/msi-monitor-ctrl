@@ -61,7 +61,7 @@ enum Tab {
 enum LogFilter {
   All,
   Events,
-  Lua,
+  Script,
   Errors,
 }
 
@@ -1586,7 +1586,7 @@ impl MonitorApp {
         match self.log_filter {
           LogFilter::All => true,
           LogFilter::Events => entry.kind == LogKind::Event,
-          LogFilter::Lua => entry.kind == LogKind::Lua,
+          LogFilter::Script => entry.kind == LogKind::Script,
           LogFilter::Errors => entry.kind == LogKind::Error,
         }
       })
@@ -1611,7 +1611,7 @@ impl MonitorApp {
           .gap_1()
           .child(self.filter_btn(LogFilter::All, "All", cx))
           .child(self.filter_btn(LogFilter::Events, "Events", cx))
-          .child(self.filter_btn(LogFilter::Lua, "Lua", cx))
+          .child(self.filter_btn(LogFilter::Script, "Script", cx))
           .child(self.filter_btn(LogFilter::Errors, "Errors", cx)),
       )
       .child(
@@ -1663,12 +1663,12 @@ impl MonitorApp {
       for entry in filtered.into_iter().take(120) {
         let color = match entry.kind {
           LogKind::Error => theme.danger,
-          LogKind::Lua => theme.info,
+          LogKind::Script => theme.info,
           LogKind::Event => theme.success,
         };
         let tag = match entry.kind {
           LogKind::Error => "ERR",
-          LogKind::Lua => "LUA",
+          LogKind::Script => "SCRIPT",
           LogKind::Event => "EVT",
         };
         list = list.child(

@@ -17,7 +17,6 @@ use enigo::Settings;
 use errors::StdError;
 use global_hotkey::GlobalHotKeyEvent;
 use global_hotkey::GlobalHotKeyManager;
-use mlua::Lua;
 use nusb::MaybeFuture;
 use rfd::MessageButtons;
 use rfd::MessageDialog;
@@ -30,13 +29,13 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-mod api;
 mod device;
 mod errors;
 mod events;
 mod gui;
 mod mouse_hotkeys;
 mod runtime;
+mod scripting;
 mod state;
 use device::commands;
 use state::AppState;
@@ -159,128 +158,6 @@ impl Args {
   }
 }
 
-impl mlua::UserData for device::MSIDevice {
-  // fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
-  //   // fields.add_field_method_get("val", |_, this| Ok(this.0));
-  //   fields.add_field_method_get("code", |_, this| Ok(Code));
-  // }
-
-  fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
-    // methods.add_method_mut("get_volume", |_, this, ()| -> Result<u32, mlua::Error> {
-    //   let val = this
-    //     .get_volume()
-    //     .map_err(mlua::ExternalError::into_lua_err)?;
-    //   Ok(val)
-    // });
-
-    methods.add_method_mut("get_kvm", |_, this, ()| -> Result<u32, mlua::Error> {
-      let val = this.get_kvm().map_err(mlua::ExternalError::into_lua_err)?;
-      Ok(val)
-    });
-
-    methods.add_method_mut("get_input", |_, this, ()| -> Result<u32, mlua::Error> {
-      let val = this
-        .get_input()
-        .map_err(mlua::ExternalError::into_lua_err)?;
-      Ok(val)
-    });
-
-    // methods.add_method_mut(
-    //   "set_volume",
-    //   |_, this, level: u8| -> Result<(), mlua::Error> {
-    //     this
-    //       .set_volume(level)
-    //       .map_err(mlua::ExternalError::into_lua_err)?;
-    //     Ok(())
-    //   },
-    // );
-
-    methods.add_method_mut(
-      "set_kvm",
-      |_, this, position: u8| -> Result<(), mlua::Error> {
-        this
-          .set_kvm(position)
-          .map_err(mlua::ExternalError::into_lua_err)?;
-        Ok(())
-      },
-    );
-
-    methods.add_method_mut(
-      "set_input",
-      |_, this, position: u8| -> Result<(), mlua::Error> {
-        this
-          .set_input(position)
-          .map_err(mlua::ExternalError::into_lua_err)?;
-        Ok(())
-      },
-    );
-
-    methods.add_method_mut("get_model_id", |_, this, ()| -> Result<u32, mlua::Error> {
-      this
-        .get_model_id()
-        .map_err(mlua::ExternalError::into_lua_err)
-    });
-
-    methods.add_method_mut(
-      "get_model_name",
-      |_, this, ()| -> Result<String, mlua::Error> {
-        this
-          .get_model_name()
-          .map_err(mlua::ExternalError::into_lua_err)
-      },
-    );
-
-    methods.add_method_mut(
-      "get_fw_version",
-      |_, this, ()| -> Result<String, mlua::Error> {
-        this
-          .get_fw_version()
-          .map_err(mlua::ExternalError::into_lua_err)
-      },
-    );
-
-    methods.add_method_mut(
-      "get_uart_version",
-      |_, this, ()| -> Result<u32, mlua::Error> {
-        this
-          .get_uart_version()
-          .map_err(mlua::ExternalError::into_lua_err)
-      },
-    );
-
-    methods.add_method_mut(
-      "get_panel_name",
-      |_, this, ()| -> Result<String, mlua::Error> {
-        this
-          .get_panel_name()
-          .map_err(mlua::ExternalError::into_lua_err)
-      },
-    );
-
-    methods.add_method_mut(
-      "get",
-      |lua, this, feature: String| -> Result<mlua::Value, mlua::Error> {
-        match this
-          .get_feature(&feature)
-          .map_err(mlua::ExternalError::into_lua_err)?
-        {
-          commands::CommandValue::Int(v) => Ok(mlua::Value::Integer(i64::from(v))),
-          commands::CommandValue::Text(s) => Ok(mlua::Value::String(lua.create_string(&s)?)),
-        }
-      },
-    );
-
-    methods.add_method_mut(
-      "set",
-      |_, this, (feature, value): (String, u32)| -> Result<(), mlua::Error> {
-        this
-          .set_feature(&feature, value)
-          .map_err(mlua::ExternalError::into_lua_err)
-      },
-    );
-  }
-}
-
 fn run_probe(json: bool) -> Result<(), Box<StdError>> {
   let probes = device::discover_monitors();
   if json {
@@ -349,8 +226,6 @@ fn run_cli_script(cmd: &str) -> Result<(), Box<StdError>> {
     let _ = hotkey_proxy.send_event(events::AppEvent::Hotkey(event));
   }));
 
-  let lua = Lua::new();
-
   let hotkeys_manager = GlobalHotKeyManager::new()?;
   let hotplug = Arc::new(Mutex::new(None));
 
@@ -376,7 +251,7 @@ fn run_cli_script(cmd: &str) -> Result<(), Box<StdError>> {
     hk_manager: Arc::new(Mutex::new(WrappedHotKeyManager(hotkeys_manager))),
     hotplug,
     screen_edge: Arc::new(Mutex::new(None)),
-    interval_callbacks: Arc::new(Mutex::new(HashMap::new())),
+    intervals: Default::default(),
     devices: Arc::new(Mutex::new(
       nusb::list_devices()
         .wait()
@@ -393,18 +268,10 @@ fn run_cli_script(cmd: &str) -> Result<(), Box<StdError>> {
   let mouse_sink: mouse_hotkeys::MouseSink = Arc::new(move |input| {
     let _ = mouse_proxy.send_event(events::AppEvent::MouseInput(input));
   });
-  api::register(&lua, state.clone(), mouse_sink, None)?;
-
-  let cmd_path = std::path::Path::new(cmd);
-  if cmd_path.is_file() {
-    let source = std::fs::read_to_string(cmd_path)
-      .map_err(|e| mlua::Error::RuntimeError(format!("could not read '{}': {}", cmd, e)))?;
-    lua.load(&source).set_name(cmd).exec()?;
-  } else {
-    lua.load(cmd).exec()?;
+  let script = scripting::Script::load_cli(cmd, &state, &mouse_sink)?;
+  if script.run_loop_requested() {
+    events::run_loop(event_loop, state);
   }
-
-  events::run_loop(event_loop, lua, state)?;
   Ok(())
 }
 

@@ -3,8 +3,6 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -22,15 +20,14 @@ use enigo::Settings;
 use global_hotkey::GlobalHotKeyEvent;
 use global_hotkey::GlobalHotKeyManager;
 use global_hotkey::HotKeyState;
-use mlua::Lua;
 use mouse_position::mouse_position::Mouse as MousePos;
 use nusb::MaybeFuture;
 use nusb::hotplug::HotplugEvent;
 
-use crate::api;
 use crate::find_screen_edge;
 use crate::mouse_hotkeys::MouseInput;
 use crate::mouse_hotkeys::MouseSink;
+use crate::scripting::Script;
 use crate::state::AppState;
 use crate::state::WrappedEnigo;
 use crate::state::WrappedHotKeyManager;
@@ -63,7 +60,7 @@ const MODIFIER_RELEASES: &[(device_query::Keycode, Key)] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogKind {
   Event,
-  Lua,
+  Script,
   Error,
 }
 
@@ -176,7 +173,7 @@ impl RuntimeHandle {
     let worker_logs = Arc::clone(&logs);
 
     thread::Builder::new()
-      .name("msi-lua-runtime".into())
+      .name("msi-script-runtime".into())
       .spawn(move || {
         run_worker(
           rx,
@@ -265,7 +262,7 @@ fn record_log(
 }
 
 fn clear_registrations(state: &AppState) {
-  // Unregister all global hotkeys before dropping Lua callbacks.
+  // Unregister all global hotkeys before dropping script callbacks.
   let registered: Vec<_> = {
     let mut hk = state.hotkeys.lock().unwrap();
     let keys = hk.keys().copied().collect();
@@ -279,7 +276,7 @@ fn clear_registrations(state: &AppState) {
   state.mouse_hotkeys.lock().unwrap().clear();
   *state.hotplug.lock().unwrap() = None;
   *state.screen_edge.lock().unwrap() = None;
-  state.interval_callbacks.lock().unwrap().clear();
+  state.intervals.clear();
 }
 
 fn sync_snapshot(
@@ -301,7 +298,7 @@ fn sync_snapshot(
   let mouse_hotkeys = state.mouse_hotkeys.lock().unwrap().names();
   let has_hotplug = state.hotplug.lock().unwrap().is_some();
   let has_screen_edge = state.screen_edge.lock().unwrap().is_some();
-  let interval_count = state.interval_callbacks.lock().unwrap().len();
+  let interval_count = state.intervals.len();
 
   let mut snap = snapshot.lock().unwrap();
   snap.script_path = script_path.clone();
@@ -317,14 +314,14 @@ fn sync_snapshot(
   snap.revision = snap.revision.wrapping_add(1);
 }
 
-fn load_lua_script(
+fn load_script(
   path: &Option<PathBuf>,
   state: &AppState,
   mouse_sink: &MouseSink,
   logs: &Arc<Mutex<VecDeque<LogEntry>>>,
   snapshot: &Arc<Mutex<RuntimeSnapshot>>,
   paused: bool,
-) -> (Option<Lua>, ScriptStatus, Option<SystemTime>) {
+) -> (Option<Script>, ScriptStatus, Option<SystemTime>) {
   clear_registrations(state);
 
   let Some(path) = path else {
@@ -338,78 +335,30 @@ fn load_lua_script(
   }
 
   let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-  let source = match std::fs::read_to_string(path) {
-    Ok(s) => s,
-    Err(err) => {
-      let msg = format!("Could not read {}: {err}", path.display());
-      record_log(logs, snapshot, LogKind::Error, msg.clone());
-      return (None, ScriptStatus::Error(msg), mtime);
-    },
-  };
-
-  let lua = Lua::new();
-  let last_lua_msg = Arc::new(Mutex::new(None::<String>));
   let logs_clone = Arc::clone(logs);
   let snap_clone = Arc::clone(snapshot);
-  let last_msg_clone = Arc::clone(&last_lua_msg);
-  let print_sink: api::LuaPrintSink = Arc::new(move |msg| {
-    let is_error = msg.starts_with("[msgbox:error]") || msg.starts_with("ERROR:");
-    if is_error {
-      *last_msg_clone.lock().unwrap() = Some(msg.clone());
-    }
-    record_log(
-      &logs_clone,
-      &snap_clone,
-      if is_error { LogKind::Error } else { LogKind::Lua },
-      msg,
-    );
-  });
-
-  if let Err(err) = api::register(&lua, state.clone(), Arc::clone(mouse_sink), Some(print_sink)) {
-    let msg = format!("Failed to initialize Lua API: {err}");
-    record_log(logs, snapshot, LogKind::Error, msg.clone());
-    return (None, ScriptStatus::Error(msg), mtime);
-  }
-
-  // In GUI mode, prevent scripts from killing the whole GUI via os.exit().
-  // Do NOT throw a Lua error here, because scripts often call os.exit() inside
-  // an xpcall error handler and throwing would recurse infinitely.
-  let exited = Arc::new(AtomicBool::new(false));
-  let exited_flag = Arc::clone(&exited);
-  let logs_exit = Arc::clone(logs);
-  let snap_exit = Arc::clone(snapshot);
-  if let Ok(os_table) = lua.globals().get::<mlua::Table>("os")
-    && let Ok(safe_exit) = lua.create_function(move |_, code: Option<i32>| -> mlua::Result<()> {
-      exited_flag.store(true, Ordering::Relaxed);
-      record_log(
-        &logs_exit,
-        &snap_exit,
-        LogKind::Error,
-        format!("Script called os.exit({}) (intercepted in GUI mode)", code.unwrap_or(0)),
-      );
-      Ok(())
-    })
-  {
-    let _ = os_table.set("exit", safe_exit);
-  }
-
-  let script_name = path.to_string_lossy().into_owned();
-  if let Err(err) = lua.load(&source).set_name(&script_name).exec() {
-    clear_registrations(state);
-    let msg = format!("{err}");
-    record_log(logs, snapshot, LogKind::Error, format!("Script error: {msg}"));
-    return (None, ScriptStatus::Error(msg), mtime);
-  }
-
-  if exited.load(Ordering::Relaxed) {
-    clear_registrations(state);
-    let msg = last_lua_msg
-      .lock()
-      .unwrap()
-      .clone()
-      .unwrap_or_else(|| "Script called os.exit() during startup".into());
-    return (None, ScriptStatus::Error(msg), mtime);
-  }
+  let script = match Script::load_desktop(
+    path,
+    state,
+    mouse_sink,
+    Arc::new(move |message, is_error| {
+      let kind = if is_error {
+        LogKind::Error
+      } else {
+        LogKind::Script
+      };
+      record_log(&logs_clone, &snap_clone, kind, message);
+    }),
+  ) {
+    Ok(script) => script,
+    Err(error) => {
+      clear_registrations(state);
+      if let Some(message) = error.log_message {
+        record_log(logs, snapshot, LogKind::Error, message);
+      }
+      return (None, ScriptStatus::Error(error.message), mtime);
+    },
+  };
 
   record_log(
     logs,
@@ -422,7 +371,7 @@ fn load_lua_script(
   } else {
     ScriptStatus::Running
   };
-  (Some(lua), status, mtime)
+  (Some(script), status, mtime)
 }
 
 #[cfg(target_os = "windows")]
@@ -491,7 +440,7 @@ fn run_worker(
     hk_manager,
     hotplug: Arc::new(Mutex::new(None)),
     screen_edge: Arc::new(Mutex::new(None)),
-    interval_callbacks: Arc::new(Mutex::new(HashMap::new())),
+    intervals: Default::default(),
     devices: Arc::new(Mutex::new(devices)),
     enigo: Arc::new(Mutex::new(WrappedEnigo(enigo))),
   };
@@ -502,8 +451,8 @@ fn run_worker(
   });
 
   let mut paused = false;
-  let (mut _lua, mut status, mut last_mtime) =
-    load_lua_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
+  let (mut _script, mut status, mut last_mtime) =
+    load_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
   sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
 
   let mut last_screen_edge: Option<&'static str> = None;
@@ -521,17 +470,17 @@ fn run_worker(
       Ok(WorkerMsg::Command(cmd)) => match cmd {
         RuntimeCommand::Load(new_path) => {
           script_path = new_path;
-          let (lua, new_status, mtime) =
-            load_lua_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
-          _lua = lua;
+          let (script, new_status, mtime) =
+            load_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
+          _script = script;
           status = new_status;
           last_mtime = mtime;
           sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
         },
         RuntimeCommand::Reload => {
-          let (lua, new_status, mtime) =
-            load_lua_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
-          _lua = lua;
+          let (script, new_status, mtime) =
+            load_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
+          _script = script;
           status = new_status;
           last_mtime = mtime;
           sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
@@ -577,7 +526,7 @@ fn run_worker(
         };
         if let Some((hk_str, name, cb)) = matched {
           record_log(&logs, &snapshot, LogKind::Event, format!("Hotkey: {name}"));
-          if let Err(err) = cb.call::<()>((hk_str,)) {
+          if let Err(err) = cb(hk_str) {
             record_log(
               &logs,
               &snapshot,
@@ -599,7 +548,7 @@ fn run_worker(
             LogKind::Event,
             format!("Mouse hotkey: {name}"),
           );
-          if let Err(err) = cb.call::<()>(name.clone()) {
+          if let Err(err) = cb(name.clone()) {
             record_log(
               &logs,
               &snapshot,
@@ -653,7 +602,7 @@ fn run_worker(
         match hotplug_event {
           HotplugEvent::Connected(d) => {
             if let Some(cb) = cb
-              && let Err(err) = cb.call::<()>(("connected", d.vendor_id(), d.product_id()))
+              && let Err(err) = cb(("connected", d.vendor_id(), d.product_id()))
             {
               record_log(
                 &logs,
@@ -668,7 +617,7 @@ fn run_worker(
             let removed = state.devices.lock().unwrap().remove(&id);
             if let Some(d) = removed
               && let Some(cb) = cb
-              && let Err(err) = cb.call::<()>(("disconnected", d.vendor_id(), d.product_id()))
+              && let Err(err) = cb(("disconnected", d.vendor_id(), d.product_id()))
             {
               record_log(
                 &logs,
@@ -679,7 +628,13 @@ fn run_worker(
             }
           },
         }
-        sync_snapshot(&snapshot, &state, &script_path, status.clone(), Some(summary));
+        sync_snapshot(
+          &snapshot,
+          &state,
+          &script_path,
+          status.clone(),
+          Some(summary),
+        );
       },
       Err(mpsc::RecvTimeoutError::Timeout) => {},
       Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -688,7 +643,7 @@ fn run_worker(
       },
     }
 
-    // Periodic checks: auto-reload on save, screen edge, and Lua intervals.
+    // Periodic checks: auto-reload on save, screen edge, and script intervals.
     if auto_reload
       && last_reload_check.elapsed() >= AUTO_RELOAD_INTERVAL
       && let Some(path) = &script_path
@@ -702,9 +657,9 @@ fn run_worker(
           LogKind::Event,
           "Detected script change — auto-reloading".into(),
         );
-        let (lua, new_status, mtime) =
-          load_lua_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
-        _lua = lua;
+        let (script, new_status, mtime) =
+          load_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
+        _script = script;
         status = new_status;
         last_mtime = mtime;
         sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
@@ -733,11 +688,17 @@ fn run_worker(
           MousePos::Error => None,
         };
         if edge != last_screen_edge {
+          let callback = state.screen_edge.lock().unwrap().clone();
           if let Some(e) = edge
-            && let Some(cb) = state.screen_edge.lock().unwrap().as_ref().cloned()
+            && let Some(cb) = callback
           {
-            record_log(&logs, &snapshot, LogKind::Event, format!("Screen edge: {e}"));
-            if let Err(err) = cb.call::<()>((e,)) {
+            record_log(
+              &logs,
+              &snapshot,
+              LogKind::Event,
+              format!("Screen edge: {e}"),
+            );
+            if let Err(err) = cb(e) {
               record_log(
                 &logs,
                 &snapshot,
@@ -750,22 +711,14 @@ fn run_worker(
         }
       }
 
-      if let Ok(mut ic) = state.interval_callbacks.lock() {
-        for (callback, (lo, hi), deadline) in ic.values_mut() {
-          if Instant::now() >= *deadline {
-            if let Err(err) = callback.call::<()>(()) {
-              record_log(
-                &logs,
-                &snapshot,
-                LogKind::Error,
-                format!("Interval callback error: {err}"),
-              );
-            }
-            let interval = rand::random_range(*lo..=*hi);
-            *deadline = Instant::now() + Duration::from_millis(interval);
-          }
-        }
-      }
+      state.intervals.poll(|err| {
+        record_log(
+          &logs,
+          &snapshot,
+          LogKind::Error,
+          format!("Interval callback error: {err}"),
+        );
+      });
     }
   }
 }
