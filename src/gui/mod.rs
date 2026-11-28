@@ -224,7 +224,7 @@ impl MonitorApp {
                 },
                 TrayAction::ReloadScript => {
                   app.runtime.reload();
-                  app.status_banner = Some("Reloading Lua script...".into());
+                  app.status_banner = Some("Reloading script...".into());
                   dirty = true;
                 },
                 TrayAction::TogglePause => {
@@ -438,7 +438,7 @@ impl MonitorApp {
 
   fn open_script_in_editor(&mut self) {
     let Some(path) = &self.prefs.script_path else {
-      self.status_banner = Some("No Lua script selected yet — pick one in Settings.".into());
+      self.status_banner = Some("Choose a script in Settings first.".into());
       return;
     };
     #[cfg(target_os = "windows")]
@@ -460,15 +460,53 @@ impl MonitorApp {
     }
   }
 
-  fn browse_script(&mut self) {
-    let picked = rfd::FileDialog::new()
-      .add_filter("Lua scripts", &["lua"])
-      .pick_file();
-    if let Some(path) = picked {
-      self.prefs.script_path = Some(path.clone());
-      let _ = self.prefs.save();
-      self.runtime.load_script(Some(path.clone()));
-      self.status_banner = Some(format!("Loaded {}", path.display()));
+  fn browse_script(&mut self, cx: &mut Context<Self>) {
+    #[cfg(not(target_os = "macos"))]
+    {
+      cx.spawn(async move |this, cx| {
+        let picked = cx
+          .background_executor()
+          .spawn(async {
+            rfd::FileDialog::new()
+              .add_filter("Lua scripts", &["lua"])
+              .pick_file()
+          })
+          .await;
+        if let Some(path) = picked {
+          let _ = this.update(cx, |app, cx| {
+            app.prefs.script_path = Some(path.clone());
+            let _ = app.prefs.save();
+            app.runtime.load_script(Some(path.clone()));
+            app.status_banner = Some(format!("Loaded {}", path.display()));
+            cx.notify();
+          });
+        }
+      })
+      .detach();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+      let receiver = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("Choose a Lua script".into()),
+      });
+      cx.spawn(async move |this, cx| {
+        if let Ok(Ok(Some(mut paths))) = receiver.await
+          && let Some(path) = paths.pop()
+        {
+          let _ = this.update(cx, |app, cx| {
+            app.prefs.script_path = Some(path.clone());
+            let _ = app.prefs.save();
+            app.runtime.load_script(Some(path.clone()));
+            app.status_banner = Some(format!("Loaded {}", path.display()));
+            cx.notify();
+          });
+        }
+      })
+      .detach();
     }
   }
 
@@ -531,10 +569,10 @@ impl MonitorApp {
   fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
     let theme = cx.theme().clone();
     let (pill_label, pill_color) = match &self.snapshot.status {
-      ScriptStatus::Running => ("Lua running", theme.success),
-      ScriptStatus::Paused => ("Lua paused", theme.warning),
-      ScriptStatus::Error(_) => ("Lua error", theme.danger),
-      ScriptStatus::NoScript => ("No Lua script", theme.muted_foreground),
+      ScriptStatus::Running => ("Script running", theme.success),
+      ScriptStatus::Paused => ("Script paused", theme.warning),
+      ScriptStatus::Error(_) => ("Script error", theme.danger),
+      ScriptStatus::NoScript => ("No script", theme.muted_foreground),
     };
 
     let is_paused = self.snapshot.status == ScriptStatus::Paused;
@@ -586,7 +624,7 @@ impl MonitorApp {
             Button::new("hdr-reload")
               .ghost()
               .small()
-              .tooltip("Reload Lua script")
+              .tooltip("Reload script")
               .label("Reload")
               .on_click(cx.listener(|this, _, _, cx| {
                 this.runtime.reload();
@@ -637,7 +675,7 @@ impl MonitorApp {
       .script_path
       .as_ref()
       .map(|p| p.display().to_string())
-      .unwrap_or_else(|| "No Lua script configured".into());
+      .unwrap_or_else(|| "No script configured".into());
 
     let mut script_card = self.card(cx).child(
       div()
@@ -653,7 +691,7 @@ impl MonitorApp {
             .flex()
             .flex_col()
             .gap_1()
-            .child(Self::section_title(IconName::FileText, "Lua script", cx))
+            .child(Self::section_title(IconName::FileText, "Script", cx))
             .child(
               div()
                 .text_size(px(13.0))
@@ -673,7 +711,7 @@ impl MonitorApp {
                 .small()
                 .label("Choose script")
                 .on_click(cx.listener(|this, _, _, cx| {
-                  this.browse_script();
+                  this.browse_script(cx);
                   cx.notify();
                 })),
             )
@@ -1731,7 +1769,7 @@ impl MonitorApp {
 
     let script_card = self
       .card(cx)
-      .child(Self::section_title(IconName::FileText, "Lua script", cx))
+      .child(Self::section_title(IconName::FileText, "Script", cx))
       .child(
         div()
           .flex()
@@ -1754,7 +1792,7 @@ impl MonitorApp {
               .small()
               .label("Choose script")
               .on_click(cx.listener(|this, _, _, cx| {
-                this.browse_script();
+                this.browse_script(cx);
                 cx.notify();
               })),
           )

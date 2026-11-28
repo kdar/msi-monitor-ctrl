@@ -435,8 +435,8 @@ pub(crate) fn parse_panel_name_response(buf: &[u8; 64]) -> Result<String, Box<St
   )
 }
 
-pub fn list_usb_devices() -> Result<Vec<UsbDeviceSummary>, Box<StdError>> {
-  let mut devices: Vec<UsbDeviceSummary> = nusb::list_devices()
+pub(crate) fn enumerate_usb_devices() -> Result<Vec<UsbDeviceSummary>, Box<StdError>> {
+  Ok(nusb::list_devices()
     .wait()
     .map_err(|e| format!("failed to list USB devices: {e}"))?
     .map(|d| {
@@ -450,8 +450,11 @@ pub fn list_usb_devices() -> Result<Vec<UsbDeviceSummary>, Box<StdError>> {
         is_known_msi: models::is_known_msi_usb_id(vendor_id, product_id),
       }
     })
-    .collect();
+    .collect())
+}
 
+pub fn list_usb_devices() -> Result<Vec<UsbDeviceSummary>, Box<StdError>> {
+  let mut devices = enumerate_usb_devices()?;
   // Deduplicate by (vid, pid, product_name) and pin known MSI devices to the top.
   devices.sort_by(|a, b| {
     b.is_known_msi

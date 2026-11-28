@@ -268,7 +268,7 @@ fn run_cli_script(cmd: &str) -> Result<(), Box<StdError>> {
   let mouse_sink: mouse_hotkeys::MouseSink = Arc::new(move |input| {
     let _ = mouse_proxy.send_event(events::AppEvent::MouseInput(input));
   });
-  let script = scripting::Script::load_cli(cmd, &state, &mouse_sink)?;
+  let script = scripting::load_cli(cmd, &state, &mouse_sink)?;
   if script.run_loop_requested() {
     events::run_loop(event_loop, state);
   }

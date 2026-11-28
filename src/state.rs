@@ -41,6 +41,28 @@ pub struct AppState {
 }
 
 impl AppState {
+  pub fn clear_registrations(&self) {
+    let registered: Vec<_> = self
+      .hotkeys
+      .lock()
+      .unwrap()
+      .drain()
+      .map(|(key, _)| key)
+      .collect();
+    if !registered.is_empty() {
+      let _ = self
+        .hk_manager
+        .lock()
+        .unwrap()
+        .0
+        .unregister_all(&registered);
+    }
+    self.mouse_hotkeys.lock().unwrap().clear();
+    *self.hotplug.lock().unwrap() = None;
+    *self.screen_edge.lock().unwrap() = None;
+    self.intervals.clear();
+  }
+
   pub fn register_hotkey(
     &self,
     binding: String,

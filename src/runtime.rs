@@ -261,24 +261,6 @@ fn record_log(
   snap.revision = snap.revision.wrapping_add(1);
 }
 
-fn clear_registrations(state: &AppState) {
-  // Unregister all global hotkeys before dropping script callbacks.
-  let registered: Vec<_> = {
-    let mut hk = state.hotkeys.lock().unwrap();
-    let keys = hk.keys().copied().collect();
-    hk.clear();
-    keys
-  };
-  if !registered.is_empty() {
-    let mgr = state.hk_manager.lock().unwrap();
-    let _ = mgr.0.unregister_all(&registered);
-  }
-  state.mouse_hotkeys.lock().unwrap().clear();
-  *state.hotplug.lock().unwrap() = None;
-  *state.screen_edge.lock().unwrap() = None;
-  state.intervals.clear();
-}
-
 fn sync_snapshot(
   snapshot: &Arc<Mutex<RuntimeSnapshot>>,
   state: &AppState,
@@ -301,6 +283,17 @@ fn sync_snapshot(
   let interval_count = state.intervals.len();
 
   let mut snap = snapshot.lock().unwrap();
+  if snap.script_path == *script_path
+    && snap.status == status
+    && snap.hotkeys == hotkeys
+    && snap.mouse_hotkeys == mouse_hotkeys
+    && snap.has_hotplug == has_hotplug
+    && snap.has_screen_edge == has_screen_edge
+    && snap.interval_count == interval_count
+    && last_usb_event.as_ref().is_none_or(|event| snap.last_usb_event.as_ref() == Some(event))
+  {
+    return;
+  }
   snap.script_path = script_path.clone();
   snap.status = status;
   snap.hotkeys = hotkeys;
@@ -322,7 +315,7 @@ fn load_script(
   snapshot: &Arc<Mutex<RuntimeSnapshot>>,
   paused: bool,
 ) -> (Option<Script>, ScriptStatus, Option<SystemTime>) {
-  clear_registrations(state);
+  state.clear_registrations();
 
   let Some(path) = path else {
     return (None, ScriptStatus::NoScript, None);
@@ -352,7 +345,7 @@ fn load_script(
   ) {
     Ok(script) => script,
     Err(error) => {
-      clear_registrations(state);
+      state.clear_registrations();
       if let Some(message) = error.log_message {
         record_log(logs, snapshot, LogKind::Error, message);
       }
@@ -451,7 +444,7 @@ fn run_worker(
   });
 
   let mut paused = false;
-  let (mut _script, mut status, mut last_mtime) =
+  let (mut script, mut status, mut last_mtime) =
     load_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
   sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
 
@@ -470,17 +463,19 @@ fn run_worker(
       Ok(WorkerMsg::Command(cmd)) => match cmd {
         RuntimeCommand::Load(new_path) => {
           script_path = new_path;
-          let (script, new_status, mtime) =
+          drop(script.take());
+          let (loaded, new_status, mtime) =
             load_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
-          _script = script;
+          script = loaded;
           status = new_status;
           last_mtime = mtime;
           sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
         },
         RuntimeCommand::Reload => {
-          let (script, new_status, mtime) =
+          drop(script.take());
+          let (loaded, new_status, mtime) =
             load_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
-          _script = script;
+          script = loaded;
           status = new_status;
           last_mtime = mtime;
           sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
@@ -510,7 +505,8 @@ fn run_worker(
           auto_reload = enabled;
         },
         RuntimeCommand::Shutdown => {
-          clear_registrations(&state);
+          drop(script.take());
+          state.clear_registrations();
           break;
         },
       },
@@ -638,7 +634,8 @@ fn run_worker(
       },
       Err(mpsc::RecvTimeoutError::Timeout) => {},
       Err(mpsc::RecvTimeoutError::Disconnected) => {
-        clear_registrations(&state);
+        drop(script.take());
+        state.clear_registrations();
         break;
       },
     }
@@ -657,9 +654,10 @@ fn run_worker(
           LogKind::Event,
           "Detected script change — auto-reloading".into(),
         );
-        let (script, new_status, mtime) =
+        drop(script.take());
+        let (loaded, new_status, mtime) =
           load_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
-        _script = script;
+        script = loaded;
         status = new_status;
         last_mtime = mtime;
         sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
@@ -720,5 +718,6 @@ fn run_worker(
         );
       });
     }
+    sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
   }
 }
