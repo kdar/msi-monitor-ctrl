@@ -84,6 +84,8 @@ struct MonitorApp {
   tab: Tab,
   scroll: [ScrollHandle; 4],
   log_filter: LogFilter,
+  log_auto_scroll: bool,
+  pending_log_scroll: bool,
   prefs: Preferences,
   runtime: RuntimeHandle,
   snapshot: RuntimeSnapshot,
@@ -174,6 +176,8 @@ impl MonitorApp {
       tab: Tab::Overview,
       scroll: std::array::from_fn(|_| ScrollHandle::new()),
       log_filter: LogFilter::All,
+      log_auto_scroll: true,
+      pending_log_scroll: true,
       prefs,
       runtime,
       snapshot,
@@ -254,8 +258,15 @@ impl MonitorApp {
           let next_snap = app.runtime.snapshot();
           if next_snap.revision != app.snapshot.revision {
             let usb_changed = next_snap.last_usb_event != app.snapshot.last_usb_event;
+            let prev_logs = app.logs.len();
+            let prev_last = app.logs.last().map(|e| (e.timestamp_secs, e.message.clone()));
             app.snapshot = next_snap;
             app.logs = app.runtime.logs();
+            let logs_changed = app.logs.len() != prev_logs
+              || app.logs.last().map(|e| (e.timestamp_secs, e.message.clone())) != prev_last;
+            if logs_changed && app.log_auto_scroll {
+              app.pending_log_scroll = true;
+            }
             if usb_changed {
               app.trigger_probe();
             }
@@ -531,6 +542,10 @@ impl MonitorApp {
     }
   }
 
+  fn scroll_logs_to_bottom(&self) {
+    self.scroll[Tab::Logs as usize].scroll_to_bottom();
+  }
+
   fn copy_text(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
     cx.write_to_clipboard(ClipboardItem::new_string(text));
     self.status_banner = Some(format!("Copied {label} to clipboard"));
@@ -664,6 +679,9 @@ impl MonitorApp {
         this.tab = tab;
         if tab == Tab::Inspector && this.usb_devices.is_empty() {
           this.trigger_probe();
+        }
+        if tab == Tab::Logs && this.log_auto_scroll {
+          this.pending_log_scroll = true;
         }
         cx.notify();
       }))
@@ -1621,7 +1639,6 @@ impl MonitorApp {
     let filtered: Vec<&LogEntry> = self
       .logs
       .iter()
-      .rev()
       .filter(|entry| {
         match self.log_filter {
           LogFilter::All => true,
@@ -1631,13 +1648,6 @@ impl MonitorApp {
         }
       })
       .collect();
-
-    let all_text = filtered
-      .iter()
-      .rev()
-      .map(|e| format!("[{}] {}", e.timestamp_secs, e.message))
-      .collect::<Vec<_>>()
-      .join("\n");
 
     let controls = div()
       .flex()
@@ -1657,14 +1667,41 @@ impl MonitorApp {
       .child(
         div()
           .flex()
+          .items_center()
           .gap_2()
+          .child(
+            Switch::new("logs-auto-scroll")
+              .accessibility_label("Auto-scroll to bottom")
+              .checked(self.log_auto_scroll)
+              .label("Auto-scroll")
+              .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                this.log_auto_scroll = *checked;
+                if *checked {
+                  this.pending_log_scroll = true;
+                  this.scroll_logs_to_bottom();
+                }
+                cx.notify();
+              })),
+          )
           .child(
             Button::new("logs-copy")
               .ghost()
               .small()
               .label("Copy")
-              .on_click(cx.listener(move |this, _, _, cx| {
-                this.copy_text(all_text.clone(), "logs", cx);
+              .on_click(cx.listener(|this, _, _, cx| {
+                let all_text = this
+                  .logs
+                  .iter()
+                  .filter(|entry| match this.log_filter {
+                    LogFilter::All => true,
+                    LogFilter::Events => entry.kind == LogKind::Event,
+                    LogFilter::Script => entry.kind == LogKind::Script,
+                    LogFilter::Errors => entry.kind == LogKind::Error,
+                  })
+                  .map(|e| format!("[{}] {}", e.timestamp_secs, e.message))
+                  .collect::<Vec<_>>()
+                  .join("\n");
+                this.copy_text(all_text, "logs", cx);
               })),
           )
           .child(
@@ -1680,13 +1717,10 @@ impl MonitorApp {
           ),
       );
 
+    let log_scroll = &self.scroll[Tab::Logs as usize];
     let mut list = div()
       .w_full()
       .p_3()
-      .rounded_lg()
-      .bg(theme.background)
-      .border_1()
-      .border_color(theme.border)
       .flex()
       .flex_col()
       .gap_1()
@@ -1700,7 +1734,8 @@ impl MonitorApp {
           .child("No matching log entries."),
       );
     } else {
-      for entry in filtered.into_iter().take(120) {
+      let start = filtered.len().saturating_sub(200);
+      for entry in &filtered[start..] {
         let color = match entry.kind {
           LogKind::Error => theme.danger,
           LogKind::Script => theme.info,
@@ -1732,15 +1767,43 @@ impl MonitorApp {
       }
     }
 
+    let log_viewport = div()
+      .relative()
+      .flex_1()
+      .min_h_0()
+      .w_full()
+      .rounded_lg()
+      .bg(theme.background)
+      .border_1()
+      .border_color(theme.border)
+      .child(
+        div()
+          .id("logs-scroll-viewport")
+          .size_full()
+          .overflow_y_scroll()
+          .track_scroll(log_scroll)
+          .child(list),
+      )
+      .child(
+        div().absolute().inset_0().child(
+          Scrollbar::vertical(log_scroll)
+            .id("logs-scrollbar")
+            .mode(ScrollbarMode::Always)
+            .viewport_from_layout(),
+        ),
+      );
+
     self
       .card(cx)
+      .flex_1()
+      .min_h_0()
       .child(Self::section_title(
         IconName::SquareTerminal,
         "Activity log",
         cx,
       ))
       .child(controls)
-      .child(list)
+      .child(log_viewport)
   }
 
   fn filter_btn(
@@ -2077,39 +2140,62 @@ impl Render for MonitorApp {
     };
 
     let tab_index = self.tab as usize;
-    let scroll = &self.scroll[tab_index];
-    let body = div()
-      .relative()
-      .flex_1()
-      .w_full()
-      .min_h_0()
-      .flex()
-      .flex_col()
-      .child(
-        div()
-          .id(("page-scroll", tab_index))
-          .min_h_0()
-          .min_w_0()
-          .flex_1()
-          .overflow_y_scroll()
-          .track_scroll(scroll)
-          .child(
-            div()
-              .w_full()
-              .max_w(px(920.0))
-              .mx_auto()
-              .p_5()
-              .child(content),
+    if self.tab == Tab::Logs && self.log_auto_scroll && self.pending_log_scroll {
+      self.pending_log_scroll = false;
+      let log_scroll = self.scroll[Tab::Logs as usize].clone();
+      log_scroll.scroll_to_bottom();
+      cx.defer(move |cx| {
+        log_scroll.scroll_to_bottom();
+        cx.refresh_windows();
+      });
+    }
+
+    let body = if self.tab == Tab::Logs {
+      div()
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .max_w(px(920.0))
+        .mx_auto()
+        .p_5()
+        .flex()
+        .flex_col()
+        .child(content)
+    } else {
+      let scroll = &self.scroll[tab_index];
+      div()
+        .relative()
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(
+          div()
+            .id(("page-scroll", tab_index))
+            .min_h_0()
+            .min_w_0()
+            .flex_1()
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .child(
+              div()
+                .w_full()
+                .max_w(px(920.0))
+                .mx_auto()
+                .p_5()
+                .child(content),
+            ),
+        )
+        .child(
+          div().absolute().inset_0().child(
+            Scrollbar::vertical(scroll)
+              .id(("page-scrollbar", tab_index))
+              .mode(ScrollbarMode::Always)
+              .viewport_from_layout(),
           ),
-      )
-      .child(
-        div().absolute().inset_0().child(
-          Scrollbar::vertical(scroll)
-            .id(("page-scrollbar", tab_index))
-            .mode(ScrollbarMode::Always)
-            .viewport_from_layout(),
-        ),
-      );
+        )
+    };
 
     let banner = self.status_banner.as_ref().map(|message| {
       div()
