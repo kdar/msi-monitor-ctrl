@@ -389,6 +389,191 @@ fn load_script(
   (Some(script), status, mtime)
 }
 
+#[cfg(target_os = "macos")]
+fn pump_macos_events() {
+  use core_foundation::runloop::CFRunLoopRunInMode;
+  use core_foundation::runloop::kCFRunLoopDefaultMode;
+  unsafe {
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, 1);
+  }
+}
+
+pub fn run_cli(cmd: &str) -> Result<(), Box<crate::errors::StdError>> {
+  let (tx, rx) = mpsc::channel::<WorkerMsg>();
+
+  let hotkey_tx = tx.clone();
+  GlobalHotKeyEvent::set_event_handler(Some(move |event| {
+    let _ = hotkey_tx.send(WorkerMsg::Hotkey(event));
+  }));
+
+  let hotkeys_manager = GlobalHotKeyManager::new()?;
+
+  let hotplug_tx = tx.clone();
+  thread::Builder::new()
+    .name("msi-hotplug".into())
+    .spawn(move || {
+      if let Ok(watch) = nusb::watch_devices() {
+        for event in futures_lite::stream::block_on(watch) {
+          if hotplug_tx.send(WorkerMsg::Hotplug(event)).is_err() {
+            break;
+          }
+        }
+      }
+    })?;
+
+  let state = AppState {
+    hotkeys: Arc::new(Mutex::new(HashMap::new())),
+    mouse_hotkeys: Default::default(),
+    hk_manager: Arc::new(Mutex::new(WrappedHotKeyManager(hotkeys_manager))),
+    hotplug: Arc::new(Mutex::new(None)),
+    screen_edge: Arc::new(Mutex::new(None)),
+    intervals: Default::default(),
+    devices: Arc::new(Mutex::new(
+      nusb::list_devices()
+        .wait()
+        .map_err(|e| format!("failed to list USB devices: {e}"))?
+        .map(|d| (d.id(), d))
+        .collect(),
+    )),
+    enigo: Arc::new(Mutex::new(WrappedEnigo(
+      Enigo::new(&Settings::default()).map_err(|e| format!("failed to init Enigo: {e}"))?,
+    ))),
+  };
+
+  let mouse_tx = tx.clone();
+  let mouse_sink: MouseSink = Arc::new(move |input| {
+    let _ = mouse_tx.send(WorkerMsg::Mouse(input));
+  });
+
+  let script = crate::scripting::load_cli(cmd, &state, &mouse_sink)?;
+  if let Some(code) = script.exit_code() {
+    state.clear_registrations();
+    drop(script);
+    std::process::exit(code);
+  }
+  if !script.run_loop_requested() {
+    return Ok(());
+  }
+
+  tracing::info!("starting main loop");
+  let mut last_screen_edge: Option<&'static str> = None;
+  let mut last_edge_check = Instant::now();
+  let mut cached_displays: Vec<DisplayInfo> = Vec::new();
+  let mut last_displays_refresh: Option<Instant> = None;
+
+  loop {
+    #[cfg(target_os = "windows")]
+    pump_windows_messages();
+    #[cfg(target_os = "macos")]
+    pump_macos_events();
+
+    match rx.recv_timeout(Duration::from_millis(50)) {
+      Ok(WorkerMsg::Hotkey(hk_event)) => {
+        if hk_event.state == HotKeyState::Released {
+          let binding = state
+            .hotkeys
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| key.id() == hk_event.id())
+            .map(|(key, (_, callback))| (key.to_string(), callback.clone()));
+          if let Some((key, callback)) = binding
+            && let Err(err) = callback(key)
+          {
+            tracing::error!("hotkey callback: {err}");
+          }
+        }
+      },
+      Ok(WorkerMsg::Mouse(input)) => {
+        let binding = state.mouse_hotkeys.lock().unwrap().on_input(input);
+        if let Some((name, callback)) = binding
+          && let Err(err) = callback(name)
+        {
+          tracing::error!("mouse hotkey callback: {err}");
+        }
+      },
+      Ok(WorkerMsg::Hotplug(hotplug_event)) => {
+        let hotplug = state.hotplug.lock().unwrap().clone();
+        if let HotplugEvent::Connected(_) = hotplug_event {
+          let device_state = device_query::DeviceState::new();
+          let keys = device_state.get_keys();
+          let mut enigo = state.enigo.lock().unwrap();
+          for (dq_key, enigo_key) in MODIFIER_RELEASES {
+            if keys.contains(dq_key)
+              && let Err(e) = enigo.0.key(*enigo_key, Direction::Release)
+            {
+              tracing::error!("simulate key release {enigo_key:?}: {e}");
+            }
+          }
+        }
+        match hotplug_event {
+          HotplugEvent::Connected(d) => {
+            if let Some(cb) = hotplug
+              && let Err(err) = cb(("connected", d.vendor_id(), d.product_id()))
+            {
+              tracing::error!("hotplug connected callback: {err}");
+            }
+            state.devices.lock().unwrap().insert(d.id(), d);
+          },
+          HotplugEvent::Disconnected(id) => {
+            if let Some(d) = state.devices.lock().unwrap().remove(&id)
+              && let Some(cb) = hotplug
+              && let Err(err) = cb(("disconnected", d.vendor_id(), d.product_id()))
+            {
+              tracing::error!("hotplug disconnected callback: {err}");
+            }
+          },
+        }
+      },
+      Ok(WorkerMsg::Command(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {},
+      Err(mpsc::RecvTimeoutError::Disconnected) => break,
+    }
+
+    if state.screen_edge.lock().unwrap().is_some()
+      && last_edge_check.elapsed() >= SCREEN_EDGE_INTERVAL
+    {
+      last_edge_check = Instant::now();
+      let needs_refresh =
+        last_displays_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+      if needs_refresh {
+        if let Ok(d) = DisplayInfo::all() {
+          cached_displays = d;
+        }
+        last_displays_refresh = Some(Instant::now());
+      }
+      let edge = match MousePos::get_mouse_position() {
+        MousePos::Position {
+          x,
+          y,
+        } => find_screen_edge(&cached_displays, x, y),
+        MousePos::Error => None,
+      };
+      if edge != last_screen_edge {
+        let callback = state.screen_edge.lock().unwrap().clone();
+        if let Some(e) = edge
+          && let Some(cb) = callback
+          && let Err(err) = cb(e)
+        {
+          tracing::error!("screen_edge callback: {err}");
+        }
+        last_screen_edge = edge;
+      }
+    }
+
+    let _ = state.intervals.poll(|err| {
+      tracing::error!("interval callback: {err}");
+    });
+
+    if let Some(code) = script.exit_code() {
+      state.clear_registrations();
+      drop(script);
+      std::process::exit(code);
+    }
+  }
+
+  Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn pump_windows_messages() {
   use windows::Win32::UI::WindowsAndMessaging::DispatchMessageW;

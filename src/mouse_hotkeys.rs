@@ -56,7 +56,7 @@ impl MouseHotkey {
         "ctrl" | "control" => Modifiers::CONTROL,
         "alt" | "option" => Modifiers::ALT,
         "shift" => Modifiers::SHIFT,
-        "super" | "cmd" | "command" | "win" => Modifiers::SUPER,
+        "super" | "cmd" | "command" | "win" => Modifiers::META,
         _ => return Err(format!("invalid mouse hotkey modifier {token:?}")),
       };
       if modifiers.contains(modifier) {

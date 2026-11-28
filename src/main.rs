@@ -3,25 +3,16 @@
   windows_subsystem = "windows"
 )]
 
-use std::collections::HashMap;
 use std::io::IsTerminal;
-use std::sync::Arc;
-use std::sync::Mutex;
 
 use clap::Parser;
 use clap::Subcommand;
 use directories::ProjectDirs;
 use display_info::DisplayInfo;
-use enigo::Enigo;
-use enigo::Settings;
 use errors::StdError;
-use global_hotkey::GlobalHotKeyEvent;
-use global_hotkey::GlobalHotKeyManager;
-use nusb::MaybeFuture;
 use rfd::MessageButtons;
 use rfd::MessageDialog;
 use rfd::MessageLevel;
-use tao::event_loop::EventLoopBuilder;
 use tracing::Level;
 use tracing::event;
 use tracing::level_filters::LevelFilter;
@@ -31,14 +22,12 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 mod device;
 mod errors;
-mod events;
 mod gui;
 mod mouse_hotkeys;
 mod runtime;
 mod scripting;
 mod state;
 use device::commands;
-use state::AppState;
 
 // Returns "n", "s", "w", "e", "ne", "nw", "se", "sw" if the mouse is at a
 // screen edge/corner where it cannot move further in that direction across
@@ -220,64 +209,7 @@ fn run_probe(json: bool) -> Result<(), Box<StdError>> {
 }
 
 fn run_cli_script(cmd: &str) -> Result<(), Box<StdError>> {
-  let event_loop = EventLoopBuilder::<events::AppEvent>::with_user_event().build();
-  let hotkey_proxy = event_loop.create_proxy();
-  GlobalHotKeyEvent::set_event_handler(Some(move |event| {
-    let _ = hotkey_proxy.send_event(events::AppEvent::Hotkey(event));
-  }));
-
-  let hotkeys_manager = GlobalHotKeyManager::new()?;
-  let hotplug = Arc::new(Mutex::new(None));
-
-  let hotplug_proxy = event_loop.create_proxy();
-  std::thread::spawn(move || {
-    let watch = nusb::watch_devices().unwrap();
-    for event in futures_lite::stream::block_on(watch) {
-      if hotplug_proxy
-        .send_event(events::AppEvent::Hotplug(event))
-        .is_err()
-      {
-        break;
-      }
-    }
-  });
-
-  use crate::state::WrappedEnigo;
-  use crate::state::WrappedHotKeyManager;
-
-  let state = AppState {
-    hotkeys: Arc::new(Mutex::new(HashMap::new())),
-    mouse_hotkeys: Default::default(),
-    hk_manager: Arc::new(Mutex::new(WrappedHotKeyManager(hotkeys_manager))),
-    hotplug,
-    screen_edge: Arc::new(Mutex::new(None)),
-    intervals: Default::default(),
-    devices: Arc::new(Mutex::new(
-      nusb::list_devices()
-        .wait()
-        .map_err(|e| format!("failed to list USB devices: {e}"))?
-        .map(|d| (d.id(), d))
-        .collect(),
-    )),
-    enigo: Arc::new(Mutex::new(WrappedEnigo(
-      Enigo::new(&Settings::default()).map_err(|e| format!("failed to init Enigo: {e}"))?,
-    ))),
-  };
-
-  let mouse_proxy = event_loop.create_proxy();
-  let mouse_sink: mouse_hotkeys::MouseSink = Arc::new(move |input| {
-    let _ = mouse_proxy.send_event(events::AppEvent::MouseInput(input));
-  });
-  let script = scripting::load_cli(cmd, &state, &mouse_sink)?;
-  if let Some(code) = script.exit_code() {
-    state.clear_registrations();
-    drop(script);
-    std::process::exit(code);
-  }
-  if script.run_loop_requested() {
-    events::run_loop(event_loop, state, script);
-  }
-  Ok(())
+  runtime::run_cli(cmd)
 }
 
 fn run_commands(category: Option<String>, json: bool) -> Result<(), Box<StdError>> {

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::mpsc;
 
 use tray_icon::Icon;
@@ -79,7 +80,7 @@ impl TrayController {
     let reload_id_cb = reload_id.clone();
     let pause_id_cb = pause_id.clone();
     let quit_id_cb = quit_id.clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
       let action = if event.id == open_id_cb {
         Some(TrayAction::ShowWindow)
       } else if event.id == reload_id_cb {
@@ -94,7 +95,7 @@ impl TrayController {
       if let Some(action) = action {
         let _ = tx.send(action);
       }
-    }));
+    })));
 
     Ok(Self {
       _tray: tray,

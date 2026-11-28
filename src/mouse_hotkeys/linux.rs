@@ -79,7 +79,7 @@ fn modifiers(mask: KeyButMask) -> Modifiers {
     (KeyButMask::CONTROL, Modifiers::CONTROL),
     (KeyButMask::MOD1, Modifiers::ALT),
     (KeyButMask::SHIFT, Modifiers::SHIFT),
-    (KeyButMask::MOD4, Modifiers::SUPER),
+    (KeyButMask::MOD4, Modifiers::META),
   ]
   .into_iter()
   .filter_map(|(flag, modifier)| mask.contains(flag).then_some(modifier))

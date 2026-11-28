@@ -101,7 +101,7 @@ fn modifiers(flags: CGEventFlags) -> Modifiers {
     (CGEventFlags::CGEventFlagControl, Modifiers::CONTROL),
     (CGEventFlags::CGEventFlagAlternate, Modifiers::ALT),
     (CGEventFlags::CGEventFlagShift, Modifiers::SHIFT),
-    (CGEventFlags::CGEventFlagCommand, Modifiers::SUPER),
+    (CGEventFlags::CGEventFlagCommand, Modifiers::META),
   ]
   .into_iter()
   .filter_map(|(flag, modifier)| flags.contains(flag).then_some(modifier))

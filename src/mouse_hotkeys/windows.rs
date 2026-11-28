@@ -102,8 +102,8 @@ fn press(button: MouseButton) -> MouseInput {
     (VK_CONTROL, Modifiers::CONTROL),
     (VK_MENU, Modifiers::ALT),
     (VK_SHIFT, Modifiers::SHIFT),
-    (VK_LWIN, Modifiers::SUPER),
-    (VK_RWIN, Modifiers::SUPER),
+    (VK_LWIN, Modifiers::META),
+    (VK_RWIN, Modifiers::META),
   ]
   .into_iter()
   .filter_map(|(key, modifier)| {
