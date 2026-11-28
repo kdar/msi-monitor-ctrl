@@ -10,7 +10,8 @@ keywords = ["msi", "monitor"]
 [dependencies]
 clap = { version = "4.6.1", features = ["derive"] }
 rusb = "0.9.4"
-mlua = { version = "0.12.2", features = ["lua54", "vendored", "send"] }
+mlua = { version = "0.12.2", features = ["lua55", "vendored", "send"] }
+rquickjs = "0.15"
 tao = "0.37.1"
 global-hotkey = "0.8.0"
 nusb = { version = "0.2.3", features = [] }

@@ -468,7 +468,7 @@ impl MonitorApp {
           .background_executor()
           .spawn(async {
             rfd::FileDialog::new()
-              .add_filter("Lua scripts", &["lua"])
+              .add_filter("Lua and JavaScript scripts", &["lua", "js", "mjs"])
               .pick_file()
           })
           .await;
@@ -491,7 +491,7 @@ impl MonitorApp {
         files: true,
         directories: false,
         multiple: false,
-        prompt: Some("Choose a Lua script".into()),
+        prompt: Some("Choose a Lua or JavaScript script".into()),
       });
       cx.spawn(async move |this, cx| {
         if let Ok(Ok(Some(mut paths))) = receiver.await
@@ -571,6 +571,8 @@ impl MonitorApp {
     let (pill_label, pill_color) = match &self.snapshot.status {
       ScriptStatus::Running => ("Script running", theme.success),
       ScriptStatus::Paused => ("Script paused", theme.warning),
+      ScriptStatus::Exited(0) => ("Script exited", theme.muted_foreground),
+      ScriptStatus::Exited(_) => ("Script exited", theme.warning),
       ScriptStatus::Error(_) => ("Script error", theme.danger),
       ScriptStatus::NoScript => ("No script", theme.muted_foreground),
     };

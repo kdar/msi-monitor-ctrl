@@ -77,7 +77,7 @@ fn find_screen_edge(displays: &[DisplayInfo], x: i32, y: i32) -> Option<&'static
 #[derive(Parser, Debug, PartialEq, Eq)]
 #[command(version, about, long_about = None)]
 struct Args {
-  /// Lua script file or inline Lua code to execute in headless CLI mode.
+  /// Lua or JavaScript script file, or inline Lua code, to run headlessly.
   /// If omitted (and no subcommand is given), launches the desktop GUI.
   #[arg(short, long)]
   cmd: Option<String>,
@@ -269,8 +269,13 @@ fn run_cli_script(cmd: &str) -> Result<(), Box<StdError>> {
     let _ = mouse_proxy.send_event(events::AppEvent::MouseInput(input));
   });
   let script = scripting::load_cli(cmd, &state, &mouse_sink)?;
+  if let Some(code) = script.exit_code() {
+    state.clear_registrations();
+    drop(script);
+    std::process::exit(code);
+  }
   if script.run_loop_requested() {
-    events::run_loop(event_loop, state);
+    events::run_loop(event_loop, state, script);
   }
   Ok(())
 }

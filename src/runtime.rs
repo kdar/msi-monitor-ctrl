@@ -36,6 +36,9 @@ const SCREEN_EDGE_INTERVAL: Duration = Duration::from_millis(50);
 const AUTO_RELOAD_INTERVAL: Duration = Duration::from_millis(750);
 const MAX_LOGS: usize = 500;
 
+#[cfg(all(test, target_os = "windows"))]
+mod script_tests;
+
 const MODIFIER_RELEASES: &[(device_query::Keycode, Key)] = &[
   (device_query::Keycode::LAlt, Key::Alt),
   #[cfg(target_os = "windows")]
@@ -76,6 +79,7 @@ pub enum ScriptStatus {
   NoScript,
   Running,
   Paused,
+  Exited(i32),
   Error(String),
 }
 
@@ -307,6 +311,20 @@ fn sync_snapshot(
   snap.revision = snap.revision.wrapping_add(1);
 }
 
+fn finish_script(
+  script: Script,
+  code: i32,
+  state: &AppState,
+  logs: &Arc<Mutex<VecDeque<LogEntry>>>,
+  snapshot: &Arc<Mutex<RuntimeSnapshot>>,
+) -> ScriptStatus {
+  state.clear_registrations();
+  drop(script);
+  let kind = if code == 0 { LogKind::Event } else { LogKind::Error };
+  record_log(logs, snapshot, kind, format!("Script exited with code {code}"));
+  ScriptStatus::Exited(code)
+}
+
 fn load_script(
   path: &Option<PathBuf>,
   state: &AppState,
@@ -359,6 +377,10 @@ fn load_script(
     LogKind::Event,
     format!("Loaded script: {}", path.display()),
   );
+  if let Some(code) = script.exit_code() {
+    let status = finish_script(script, code, state, logs, snapshot);
+    return (None, status, mtime);
+  }
   let status = if paused {
     ScriptStatus::Paused
   } else {
@@ -640,30 +662,6 @@ fn run_worker(
       },
     }
 
-    // Periodic checks: auto-reload on save, screen edge, and script intervals.
-    if auto_reload
-      && last_reload_check.elapsed() >= AUTO_RELOAD_INTERVAL
-      && let Some(path) = &script_path
-    {
-      last_reload_check = Instant::now();
-      let current_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-      if current_mtime.is_some() && current_mtime != last_mtime {
-        record_log(
-          &logs,
-          &snapshot,
-          LogKind::Event,
-          "Detected script change — auto-reloading".into(),
-        );
-        drop(script.take());
-        let (loaded, new_status, mtime) =
-          load_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
-        script = loaded;
-        status = new_status;
-        last_mtime = mtime;
-        sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
-      }
-    }
-
     if !paused {
       if state.screen_edge.lock().unwrap().is_some()
         && last_edge_check.elapsed() >= SCREEN_EDGE_INTERVAL
@@ -718,6 +716,34 @@ fn run_worker(
         );
       });
     }
+    if let Some(code) = script.as_ref().and_then(Script::exit_code)
+      && let Some(script) = script.take()
+    {
+      status = finish_script(script, code, &state, &logs, &snapshot);
+    }
+    // Reload after settling any exit requested by the current script.
+    if auto_reload
+      && last_reload_check.elapsed() >= AUTO_RELOAD_INTERVAL
+      && let Some(path) = &script_path
+    {
+      last_reload_check = Instant::now();
+      let current_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+      if current_mtime.is_some() && current_mtime != last_mtime {
+        record_log(
+          &logs,
+          &snapshot,
+          LogKind::Event,
+          "Detected script change — auto-reloading".into(),
+        );
+        drop(script.take());
+        let (loaded, new_status, mtime) =
+          load_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
+        script = loaded;
+        status = new_status;
+        last_mtime = mtime;
+      }
+    }
+
     sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
   }
 }

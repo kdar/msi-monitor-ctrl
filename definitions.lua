@@ -13,6 +13,16 @@ _G.host_family = ""
 ---@return nil
 function sleep_ms(duration) end
 
+--- Run a program synchronously and return its process exit status.
+---@param program string
+---@param args? string[]
+---@return integer
+function execute(program, args) end
+
+--- Stop the current script. In headless mode this becomes the process exit code.
+---@param code? integer Defaults to 0.
+function exit(code) end
+
 ---@param hotkey string
 ---@param callback function   
 ---@return nil

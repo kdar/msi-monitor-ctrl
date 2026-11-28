@@ -10,6 +10,7 @@ use mlua::Lua;
 use mlua::Table;
 
 use super::Callback;
+use super::ExitRequest;
 use super::LoadError;
 use super::Output;
 use crate::errors::StdError;
@@ -24,22 +25,26 @@ type PrintSink = Arc<dyn Fn(String) + Send + Sync>;
 pub(crate) struct Script {
   lua: Lua,
   run_loop: Arc<AtomicBool>,
+  exit: ExitRequest,
 }
 
 impl Script {
   fn new(state: &AppState, mouse_sink: &MouseSink, print: Option<PrintSink>) -> mlua::Result<Self> {
     let lua = Lua::new();
     let run_loop = Arc::new(AtomicBool::new(false));
+    let exit = ExitRequest::default();
     api::register(
       &lua,
       state.clone(),
       Arc::clone(mouse_sink),
       print,
       Arc::clone(&run_loop),
+      exit.clone(),
     )?;
     Ok(Self {
       lua,
       run_loop,
+      exit,
     })
   }
 
@@ -53,15 +58,21 @@ impl Script {
     if path.is_file() {
       let source = std::fs::read_to_string(path)
         .map_err(|err| mlua::Error::RuntimeError(format!("could not read '{cmd}': {err}")))?;
-      script.lua.load(&source).set_name(cmd).exec()?;
+      script
+        .exit
+        .run(|| script.lua.load(&source).set_name(cmd).exec())?;
     } else {
-      script.lua.load(cmd).exec()?;
+      script.exit.run(|| script.lua.load(cmd).exec())?;
     }
     Ok(script)
   }
 
   pub(crate) fn run_loop_requested(&self) -> bool {
     self.run_loop.load(Ordering::Relaxed)
+  }
+
+  pub(super) fn exit_code(&self) -> Option<i32> {
+    self.exit.code()
   }
 
   pub(crate) fn load_desktop(
@@ -89,10 +100,14 @@ impl Script {
 
     let exited = intercept_exit(&script.lua, output);
     script
-      .lua
-      .load(&source)
-      .set_name(path.to_string_lossy())
-      .exec()
+      .exit
+      .run(|| {
+        script
+          .lua
+          .load(&source)
+          .set_name(path.to_string_lossy())
+          .exec()
+      })
       .map_err(|err| {
         LoadError {
           message: err.to_string(),
@@ -100,7 +115,7 @@ impl Script {
         }
       })?;
 
-    if exited.load(Ordering::Relaxed) {
+    if script.exit_code().is_none() && exited.load(Ordering::Relaxed) {
       return Err(LoadError {
         message: last_error
           .lock()
@@ -136,8 +151,12 @@ fn intercept_exit(lua: &Lua, output: Output) -> Arc<AtomicBool> {
   exited
 }
 
-fn callback<Args: IntoLuaMulti + 'static>(function: Function) -> Callback<Args> {
-  Arc::new(move |args| function.call::<()>(args).map_err(|err| err.to_string()))
+fn callback<Args: IntoLuaMulti + 'static>(
+  function: Function,
+  exit: &ExitRequest,
+) -> Callback<Args> {
+  let exit = exit.clone();
+  Arc::new(move |args| exit.run(|| function.call::<()>(args).map_err(|err| err.to_string())))
 }
 
 #[cfg(test)]
@@ -157,7 +176,7 @@ mod tests {
       )
       .eval()
       .unwrap();
-    let hotplug = callback(function);
+    let hotplug = callback(function, &ExitRequest::default());
     hotplug(("connected", 0x1462u16, 0x3fa4u16)).unwrap();
     assert!(
       hotplug(("disconnected", 0x1462, 0x3fa4))

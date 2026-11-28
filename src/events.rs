@@ -18,6 +18,7 @@ use tracing::event;
 
 use crate::find_screen_edge;
 use crate::mouse_hotkeys::MouseInput;
+use crate::scripting::Script;
 use crate::state::AppState;
 
 const SCREEN_EDGE_INTERVAL: Duration = Duration::from_millis(50);
@@ -57,12 +58,13 @@ fn wait_for_next_check(next_interval: Option<Instant>, next_edge: Option<Instant
     .map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
 }
 
-pub fn run_loop(event_loop: EventLoop<AppEvent>, state: AppState) {
+pub fn run_loop(event_loop: EventLoop<AppEvent>, state: AppState, script: Script) {
   event!(Level::INFO, "starting main loop");
   let mut last_screen_edge: Option<&'static str> = None;
   let mut last_edge_check = Instant::now();
   let mut cached_displays: Vec<DisplayInfo> = Vec::new();
   let mut last_displays_refresh: Option<Instant> = None;
+  let mut script = Some(script);
   event_loop.run(move |event, _, control_flow| {
     if let Event::MainEventsCleared = event {
       if state.screen_edge.lock().unwrap().is_some()
@@ -166,6 +168,11 @@ pub fn run_loop(event_loop: EventLoop<AppEvent>, state: AppState) {
           },
         };
       };
+    }
+    if let Some(code) = script.as_ref().and_then(Script::exit_code) {
+      state.clear_registrations();
+      drop(script.take());
+      *control_flow = ControlFlow::ExitWithCode(code);
     }
   });
 }
