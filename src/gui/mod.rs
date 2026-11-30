@@ -209,6 +209,7 @@ impl MonitorApp {
   fn start_poller(&self, cx: &mut Context<Self>) {
     cx.spawn(async move |this, cx| {
       let mut tick: u64 = 0;
+      let mut probe_debounce_ticks: u8 = 0;
       loop {
         cx.background_executor()
           .timer(Duration::from_millis(250))
@@ -263,9 +264,16 @@ impl MonitorApp {
               app.pending_log_scroll = true;
             }
             if usb_changed {
-              app.trigger_probe();
+              // Debounce USB hub/device bursts (~500ms) during KVM switches.
+              probe_debounce_ticks = 2;
             }
             dirty = true;
+          }
+          if probe_debounce_ticks > 0 {
+            probe_debounce_ticks -= 1;
+            if probe_debounce_ticks == 0 {
+              app.trigger_probe();
+            }
           }
 
           // 3. Apply background probe / switch / watch results

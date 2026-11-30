@@ -2,6 +2,8 @@ pub mod commands;
 pub mod models;
 
 use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -68,6 +70,45 @@ pub struct MonitorProbe {
 
 // usb.idVendor == 0x1462 && usb.idProduct == 0x3fa4
 
+type OpenRequest = (u16, u16, mpsc::Sender<Result<HidDevice, String>>);
+
+/// On macOS, hidapi schedules its global `IOHIDManager` on the `CFRunLoop` of
+/// whichever thread first calls `hid_init()`. Running all `HidApi` creation,
+/// refresh, and `open()` calls on one persistent thread keeps that `CFRunLoop`
+/// alive for the lifetime of the process and serializes enumeration safely.
+fn open_hid_device(vendor_id: u16, product_id: u16) -> Result<HidDevice, String> {
+  static HID_TX: OnceLock<mpsc::Sender<OpenRequest>> = OnceLock::new();
+  let tx = HID_TX.get_or_init(|| {
+    let (tx, rx) = mpsc::channel::<OpenRequest>();
+    let _ = thread::Builder::new()
+      .name("msi-hid-manager".into())
+      .spawn(move || {
+        let mut api = HidApi::new();
+        while let Ok((vid, pid, reply)) = rx.recv() {
+          if api.is_err() {
+            api = HidApi::new();
+          }
+          let result = match &mut api {
+            Ok(hid) => hid
+              .refresh_devices()
+              .and_then(|()| hid.open(vid, pid))
+              .map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
+          };
+          let _ = reply.send(result);
+        }
+      });
+    tx
+  });
+
+  let (reply_tx, reply_rx) = mpsc::channel();
+  tx.send((vendor_id, product_id, reply_tx))
+    .map_err(|_| "HID manager thread stopped".to_string())?;
+  reply_rx
+    .recv()
+    .map_err(|_| "HID manager thread closed".to_string())?
+}
+
 pub(crate) struct MSIDevice {
   device: Mutex<HidDevice>,
 }
@@ -76,7 +117,7 @@ impl MSIDevice {
   pub(crate) fn open(vendor_id: u16, product_id: u16) -> Result<Self, Box<StdError>> {
     let mut last_err = None;
     for attempt in 0..3 {
-      match HidApi::new().and_then(|api| api.open(vendor_id, product_id)) {
+      match open_hid_device(vendor_id, product_id) {
         Ok(device) => {
           return Ok(Self {
             device: Mutex::new(device),
@@ -91,7 +132,9 @@ impl MSIDevice {
       }
     }
     Err(match last_err {
-      Some(err) => format!("unable to open HID device 0x{vendor_id:04x}:0x{product_id:04x}: {err}").into(),
+      Some(err) => {
+        format!("unable to open HID device 0x{vendor_id:04x}:0x{product_id:04x}: {err}").into()
+      },
       None => "unable to find device".into(),
     })
   }
