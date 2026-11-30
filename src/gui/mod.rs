@@ -346,7 +346,12 @@ impl MonitorApp {
           // entity update so WndProc messages cannot re-entrantly borrow App.
           #[cfg(target_os = "windows")]
           show_main_window_win32();
-          let _ = cx.update(|cx| cx.activate(true));
+          let _ = cx.update(|cx| {
+            cx.activate(true);
+            for win in cx.windows() {
+              let _ = win.update(cx, |_, window, _| window.activate_window());
+            }
+          });
         }
         if !matches!(keep_going, Ok(true)) {
           break;
@@ -2359,6 +2364,11 @@ pub fn run_gui() -> Result<(), Box<crate::errors::StdError>> {
           if close_to_tray {
             #[cfg(target_os = "windows")]
             if hide_main_window_win32() {
+              return false;
+            }
+            #[cfg(target_os = "macos")]
+            {
+              cx.hide();
               return false;
             }
           }
