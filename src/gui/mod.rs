@@ -2310,7 +2310,6 @@ fn show_main_window_win32() {
 pub fn run_gui() -> Result<(), Box<crate::errors::StdError>> {
   let prefs = Preferences::load();
   let start_minimized = prefs.start_minimized;
-  let runtime = RuntimeHandle::start(prefs.script_path.clone(), prefs.auto_reload)?;
 
   gpui_kit::application()
     .with_assets(gpui_kit::assets::Assets)
@@ -2319,6 +2318,17 @@ pub fn run_gui() -> Result<(), Box<crate::errors::StdError>> {
       theme::init(cx);
       theme::init_glass(prefs.frosted_glass, prefs.glass_opacity, cx);
       theme::apply(&prefs.theme, cx);
+
+      // Start the runtime after GPUI has initialized NSApplication on macOS so
+      // Carbon's GetApplicationEventTarget() is active for global hotkeys.
+      let runtime = match RuntimeHandle::start(prefs.script_path.clone(), prefs.auto_reload) {
+        Ok(rt) => rt,
+        Err(err) => {
+          tracing::error!("Failed to start script runtime: {err}");
+          cx.quit();
+          return;
+        },
+      };
 
       let tray = TrayController::new().ok();
       let runtime_close = runtime.clone();

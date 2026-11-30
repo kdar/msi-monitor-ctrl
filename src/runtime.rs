@@ -391,10 +391,40 @@ fn load_script(
 
 #[cfg(target_os = "macos")]
 fn pump_macos_events() {
+  use std::ffi::c_void;
+  use std::ptr;
+
   use core_foundation::runloop::CFRunLoopRunInMode;
   use core_foundation::runloop::kCFRunLoopDefaultMode;
+
+  #[link(name = "Carbon", kind = "framework")]
+  unsafe extern "C" {
+    fn ReceiveNextEvent(
+      in_num_types: usize,
+      in_list: *const c_void,
+      in_timeout: f64,
+      in_pull_event: u8,
+      out_event: *mut *mut c_void,
+    ) -> i32;
+    fn GetEventDispatcherTarget() -> *mut c_void;
+    fn SendEventToEventTarget(in_event: *mut c_void, in_target: *mut c_void) -> i32;
+    fn ReleaseEvent(in_event: *mut c_void);
+  }
+
   unsafe {
+    // Pump CFRunLoop sources (e.g. CGEventTap for media keys).
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, 1);
+
+    // Pump Carbon's HIToolbox event queue so global-hotkey's
+    // InstallEventHandler(GetApplicationEventTarget(), ...) receives
+    // kEventHotKeyPressed / kEventHotKeyReleased in headless CLI mode.
+    let target = GetEventDispatcherTarget();
+    let mut event: *mut c_void = ptr::null_mut();
+    while ReceiveNextEvent(0, ptr::null(), 0.0, 1, &mut event) == 0 && !event.is_null() {
+      let _ = SendEventToEventTarget(event, target);
+      ReleaseEvent(event);
+      event = ptr::null_mut();
+    }
   }
 }
 
