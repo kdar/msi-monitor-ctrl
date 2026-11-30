@@ -116,6 +116,7 @@ pub struct RuntimeSnapshot {
   pub has_screen_edge: bool,
   pub interval_count: usize,
   pub last_usb_event: Option<String>,
+  pub usb_revision: u64,
   pub revision: u64,
 }
 
@@ -130,6 +131,7 @@ impl Default for RuntimeSnapshot {
       has_screen_edge: false,
       interval_count: 0,
       last_usb_event: None,
+      usb_revision: 0,
       revision: 0,
     }
   }
@@ -317,7 +319,7 @@ fn sync_snapshot(
     && snap.has_hotplug == has_hotplug
     && snap.has_screen_edge == has_screen_edge
     && snap.interval_count == interval_count
-    && last_usb_event.as_ref().is_none_or(|event| snap.last_usb_event.as_ref() == Some(event))
+    && last_usb_event.is_none()
   {
     return;
   }
@@ -330,6 +332,7 @@ fn sync_snapshot(
   snap.interval_count = interval_count;
   if let Some(ev) = last_usb_event {
     snap.last_usb_event = Some(ev);
+    snap.usb_revision = snap.usb_revision.wrapping_add(1);
   }
   snap.revision = snap.revision.wrapping_add(1);
 }

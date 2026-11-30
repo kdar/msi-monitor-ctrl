@@ -252,8 +252,9 @@ impl MonitorApp {
 
           // 2. Sync runtime snapshot & logs
           let next_snap = app.runtime.snapshot();
+          let mut usb_changed = false;
           if next_snap.revision != app.snapshot.revision {
-            let usb_changed = next_snap.last_usb_event != app.snapshot.last_usb_event;
+            usb_changed = next_snap.usb_revision != app.snapshot.usb_revision;
             let prev_logs = app.logs.len();
             let prev_last = app.logs.last().map(|e| (e.timestamp_secs, e.message.clone()));
             app.snapshot = next_snap;
@@ -264,14 +265,17 @@ impl MonitorApp {
               app.pending_log_scroll = true;
             }
             if usb_changed {
-              // Debounce USB hub/device bursts (~500ms) during KVM switches.
-              probe_debounce_ticks = 2;
+              // Debounce USB hub/device bursts (~750ms) during KVM switches so
+              // OS HID drivers finish binding before we probe.
+              probe_debounce_ticks = 3;
             }
             dirty = true;
           }
-          if probe_debounce_ticks > 0 {
-            probe_debounce_ticks -= 1;
-            if probe_debounce_ticks == 0 {
+          if !usb_changed && probe_debounce_ticks > 0 {
+            if probe_debounce_ticks > 1 {
+              probe_debounce_ticks -= 1;
+            } else if !app.probing {
+              probe_debounce_ticks = 0;
               app.trigger_probe();
             }
           }
