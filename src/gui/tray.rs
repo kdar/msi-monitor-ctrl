@@ -117,25 +117,30 @@ impl TrayController {
   }
 }
 
-/// Load the app's real icon (`assets/msi-monitor-ctrl.ico`) on Windows via the
-/// embedded executable resource or asset path, falling back to a procedural RGBA icon.
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../../assets/msi-monitor-ctrl.png");
+
+/// Load the app's real icon (`assets/msi-monitor-ctrl.ico` on Windows,
+/// embedded `assets/msi-monitor-ctrl.png` on macOS/Linux/fallback).
 fn load_tray_icon() -> Result<Icon, String> {
   #[cfg(target_os = "windows")]
   {
     if let Ok(icon) = Icon::from_resource(1, Some((32, 32))) {
       return Ok(icon);
     }
-    let manifest_ico = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-      .join("assets")
-      .join("msi-monitor-ctrl.ico");
-    if let Ok(icon) = Icon::from_path(&manifest_ico, Some((32, 32))) {
-      return Ok(icon);
-    }
-    if let Ok(icon) = Icon::from_path("assets/msi-monitor-ctrl.ico", Some((32, 32))) {
-      return Ok(icon);
-    }
   }
-  build_monitor_icon()
+  load_embedded_png_icon().or_else(|_| build_monitor_icon())
+}
+
+fn load_embedded_png_icon() -> Result<Icon, String> {
+  let img = image::load_from_memory_with_format(TRAY_ICON_PNG, image::ImageFormat::Png)
+    .map_err(|e| format!("could not decode tray icon PNG: {e}"))?;
+  // 44x44 renders crisply on Retina macOS menu bars (22pt @2x) and scales cleanly elsewhere.
+  let resized = img
+    .resize_exact(44, 44, image::imageops::FilterType::Lanczos3)
+    .into_rgba8();
+  let (width, height) = resized.dimensions();
+  Icon::from_rgba(resized.into_raw(), width, height)
+    .map_err(|e| format!("invalid embedded tray icon: {e}"))
 }
 
 /// Crisp 32x32 amber-accented OLED monitor fallback icon.

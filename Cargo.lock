@@ -4766,6 +4766,7 @@ dependencies = [
  "futures-lite",
  "global-hotkey",
  "gpui-kit",
+ "image",
  "mlua",
  "mouse_position",
  "nusb",
