@@ -110,6 +110,7 @@ enum CliCommand {
 }
 
 impl Args {
+  #[cfg(any(target_os = "windows", test))]
   fn is_cli_mode(&self) -> bool {
     self.cmd.is_some() || self.command.is_some()
   }
