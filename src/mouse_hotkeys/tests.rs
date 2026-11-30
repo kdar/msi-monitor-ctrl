@@ -3,6 +3,7 @@ use std::sync::Arc;
 use global_hotkey::hotkey::Modifiers;
 
 use super::MouseButton;
+use super::MouseFilter;
 use super::MouseHotkey;
 use super::MouseHotkeys;
 use super::MouseInput;
@@ -102,4 +103,32 @@ fn a_new_press_replaces_stale_state_from_a_missed_release() {
   assert!(mouse.on_input(press(Modifiers::CONTROL)).is_none());
   let (name, callback) = mouse.on_input(release()).unwrap();
   callback(name).unwrap();
+}
+
+#[test]
+fn mouse_filter_swallows_only_matched_press_and_paired_release() {
+  let filter = MouseFilter::default();
+  let binding = MouseHotkey::parse("ctrl+shift+MouseBack").unwrap();
+  filter.insert(binding);
+
+  // Unmatched click passes through.
+  assert!(!filter.should_swallow(&MouseInput::Pressed(MouseButton::Back, Modifiers::empty())));
+  assert!(!filter.should_swallow(&MouseInput::Released(MouseButton::Back)));
+
+  // Matched press and its paired release are both swallowed.
+  assert!(filter.should_swallow(&MouseInput::Pressed(
+    MouseButton::Back,
+    Modifiers::CONTROL | Modifiers::SHIFT,
+  )));
+  assert!(filter.should_swallow(&MouseInput::Released(MouseButton::Back)));
+
+  // Subsequent release without a matched press passes through.
+  assert!(!filter.should_swallow(&MouseInput::Released(MouseButton::Back)));
+
+  // After removal, previously matched binding passes through again.
+  filter.remove(&binding);
+  assert!(!filter.should_swallow(&MouseInput::Pressed(
+    MouseButton::Back,
+    Modifiers::CONTROL | Modifiers::SHIFT,
+  )));
 }

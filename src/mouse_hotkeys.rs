@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::mpsc;
 use std::thread;
 
@@ -77,9 +79,59 @@ pub enum MouseInput {
 }
 
 #[derive(Default)]
+struct FilterState {
+  active: HashSet<MouseHotkey>,
+  swallowed: HashSet<MouseButton>,
+}
+
+/// Fast, lock-minimal filter shared with the OS mouse hook thread so matched
+/// mouse hotkey clicks (both press and paired release) can be swallowed before
+/// reaching the focused application.
+#[derive(Clone, Default)]
+pub(super) struct MouseFilter(Arc<Mutex<FilterState>>);
+
+impl MouseFilter {
+  fn insert(&self, hotkey: MouseHotkey) {
+    self.0.lock().unwrap().active.insert(hotkey);
+  }
+
+  fn remove(&self, hotkey: &MouseHotkey) {
+    let mut state = self.0.lock().unwrap();
+    state.active.remove(hotkey);
+  }
+
+  fn clear(&self) {
+    let mut state = self.0.lock().unwrap();
+    state.active.clear();
+    state.swallowed.clear();
+  }
+
+  #[cfg_attr(target_os = "linux", allow(dead_code))]
+  pub(super) fn should_swallow(&self, input: &MouseInput) -> bool {
+    let mut state = self.0.lock().unwrap();
+    match *input {
+      MouseInput::Pressed(button, modifiers) => {
+        let matched = state.active.contains(&MouseHotkey {
+          button,
+          modifiers,
+        });
+        if matched {
+          state.swallowed.insert(button);
+        } else {
+          state.swallowed.remove(&button);
+        }
+        matched
+      },
+      MouseInput::Released(button) => state.swallowed.remove(&button),
+    }
+  }
+}
+
+#[derive(Default)]
 pub struct MouseHotkeys {
   bindings: HashMap<MouseHotkey, (String, Callback<String>)>,
   pressed: HashMap<MouseButton, Option<MouseHotkey>>,
+  filter: MouseFilter,
   listener_started: bool,
 }
 
@@ -95,9 +147,10 @@ impl MouseHotkeys {
       return Err(format!("mouse hotkey already registered: {name}"));
     }
     if !self.listener_started {
-      start_listener(Arc::clone(sink))?;
+      start_listener(Arc::clone(sink), self.filter.clone())?;
       self.listener_started = true;
     }
+    self.filter.insert(hotkey);
     self.bindings.insert(hotkey, (name, callback));
     Ok(())
   }
@@ -105,6 +158,7 @@ impl MouseHotkeys {
   pub fn clear(&mut self) {
     self.bindings.clear();
     self.pressed.clear();
+    self.filter.clear();
   }
 
   pub fn unregister(&mut self, name: &str) -> bool {
@@ -113,6 +167,7 @@ impl MouseHotkeys {
     };
     let removed = self.bindings.remove(&hotkey).is_some();
     if removed {
+      self.filter.remove(&hotkey);
       self.pressed.retain(|_, active| *active != Some(hotkey));
     }
     removed
@@ -143,13 +198,13 @@ impl MouseHotkeys {
   }
 }
 
-fn start_listener(sink: MouseSink) -> Result<(), String> {
+fn start_listener(sink: MouseSink, filter: MouseFilter) -> Result<(), String> {
   let (ready_tx, ready_rx) = mpsc::channel();
   thread::Builder::new()
     .name("mouse-hotkeys".into())
     .spawn(move || {
       let mut listening = false;
-      let result = platform::listen(sink, || {
+      let result = platform::listen(sink, filter, || {
         listening = true;
         let _ = ready_tx.send(Ok(()));
       });

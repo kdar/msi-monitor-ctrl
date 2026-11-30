@@ -7,12 +7,17 @@ use x11rb::protocol::xproto;
 use x11rb::protocol::xproto::KeyButMask;
 
 use super::MouseButton;
+use super::MouseFilter;
 use super::MouseInput;
 use super::MouseSink;
 
 const XI_ALL_MASTER_DEVICES: u16 = 1;
 
-pub(super) fn listen(sink: MouseSink, ready: impl FnOnce()) -> Result<(), String> {
+pub(super) fn listen(
+  sink: MouseSink,
+  _filter: MouseFilter,
+  ready: impl FnOnce(),
+) -> Result<(), String> {
   if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
     return Err("global mouse hotkeys on Linux require an X11 session".into());
   }

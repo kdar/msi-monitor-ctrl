@@ -32,16 +32,21 @@ use windows::Win32::UI::WindowsAndMessaging::XBUTTON1;
 use windows::Win32::UI::WindowsAndMessaging::XBUTTON2;
 
 use super::MouseButton;
+use super::MouseFilter;
 use super::MouseInput;
 use super::MouseSink;
 
 thread_local! {
-  static SINK: OnceCell<MouseSink> = const { OnceCell::new() };
+  static HOOK: OnceCell<(MouseSink, MouseFilter)> = const { OnceCell::new() };
 }
 
-pub(super) fn listen(sink: MouseSink, ready: impl FnOnce()) -> Result<(), String> {
-  SINK.with(|current| {
-    let _ = current.set(sink);
+pub(super) fn listen(
+  sink: MouseSink,
+  filter: MouseFilter,
+  ready: impl FnOnce(),
+) -> Result<(), String> {
+  HOOK.with(|current| {
+    let _ = current.set((sink, filter));
   });
   let hook = unsafe {
     GetModuleHandleW(None)
@@ -88,11 +93,16 @@ unsafe extern "system" fn mouse_event(code: i32, message: WPARAM, data: LPARAM) 
       _ => None,
     }
   {
-    SINK.with(|sink| {
-      if let Some(sink) = sink.get() {
+    let swallow = HOOK.with(|hook| {
+      hook.get().is_some_and(|(sink, filter)| {
+        let swallow = filter.should_swallow(&input);
         sink(input);
-      }
+        swallow
+      })
     });
+    if swallow {
+      return LRESULT(1);
+    }
   }
   unsafe { CallNextHookEx(None, code, message, data) }
 }

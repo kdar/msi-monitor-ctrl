@@ -19,6 +19,7 @@ use core_graphics::event::EventField;
 use global_hotkey::hotkey::Modifiers;
 
 use super::MouseButton;
+use super::MouseFilter;
 use super::MouseInput;
 use super::MouseSink;
 
@@ -27,7 +28,11 @@ unsafe extern "C" {
   fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
 }
 
-pub(super) fn listen(sink: MouseSink, ready: impl FnOnce()) -> Result<(), String> {
+pub(super) fn listen(
+  sink: MouseSink,
+  filter: MouseFilter,
+  ready: impl FnOnce(),
+) -> Result<(), String> {
   use CGEventType::LeftMouseDown;
   use CGEventType::LeftMouseUp;
   use CGEventType::OtherMouseDown;
@@ -37,33 +42,53 @@ pub(super) fn listen(sink: MouseSink, ready: impl FnOnce()) -> Result<(), String
   use CGEventType::TapDisabledByTimeout;
   use CGEventType::TapDisabledByUserInput;
   let tap_port = Arc::new(AtomicPtr::<c_void>::new(std::ptr::null_mut()));
-  let tap_port_cb = Arc::clone(&tap_port);
-  let tap = CGEventTap::new(
-    CGEventTapLocation::Session,
-    CGEventTapPlacement::HeadInsertEventTap,
-    CGEventTapOptions::ListenOnly,
-    vec![LeftMouseDown, LeftMouseUp, RightMouseDown, RightMouseUp, OtherMouseDown, OtherMouseUp],
-    move |_, kind, event| {
-      if matches!(kind, TapDisabledByTimeout | TapDisabledByUserInput) {
-        let port = tap_port_cb.load(Ordering::Acquire);
-        if !port.is_null() {
-          unsafe { CGEventTapEnable(port.cast(), true) };
+  let events = vec![
+    LeftMouseDown,
+    LeftMouseUp,
+    RightMouseDown,
+    RightMouseUp,
+    OtherMouseDown,
+    OtherMouseUp,
+  ];
+  let make_tap = |options: CGEventTapOptions| {
+    let tap_port_cb = Arc::clone(&tap_port);
+    let sink = Arc::clone(&sink);
+    let filter = filter.clone();
+    CGEventTap::new(
+      CGEventTapLocation::Session,
+      CGEventTapPlacement::HeadInsertEventTap,
+      options,
+      events.clone(),
+      move |_, kind, event| {
+        if matches!(kind, TapDisabledByTimeout | TapDisabledByUserInput) {
+          let port = tap_port_cb.load(Ordering::Acquire);
+          if !port.is_null() {
+            unsafe { CGEventTapEnable(port.cast(), true) };
+          }
+          return CallbackResult::Keep;
         }
-        return CallbackResult::Keep;
-      }
-      if let Some(button) = button(kind, event) {
-        let input = match kind {
-          LeftMouseDown | RightMouseDown | OtherMouseDown => {
-            MouseInput::Pressed(button, modifiers(event.get_flags()))
-          },
-          _ => MouseInput::Released(button),
-        };
-        sink(input);
-      }
-      CallbackResult::Keep
-    },
-  )
-  .map_err(|_| "could not start the macOS mouse listener. Allow Input Monitoring in System Settings and relaunch".to_string())?;
+        if let Some(button) = button(kind, event) {
+          let input = match kind {
+            LeftMouseDown | RightMouseDown | OtherMouseDown => {
+              MouseInput::Pressed(button, modifiers(event.get_flags()))
+            },
+            _ => MouseInput::Released(button),
+          };
+          let swallow = filter.should_swallow(&input);
+          sink(input);
+          if swallow {
+            return CallbackResult::Drop;
+          }
+        }
+        CallbackResult::Keep
+      },
+    )
+  };
+  // Prefer an active tap (Default) so matched mouse hotkeys can be swallowed;
+  // fall back to ListenOnly if Accessibility permission isn't granted.
+  let tap = make_tap(CGEventTapOptions::Default)
+    .or_else(|_| make_tap(CGEventTapOptions::ListenOnly))
+    .map_err(|_| "could not start the macOS mouse listener. Allow Input Monitoring (or Accessibility to suppress clicks) in System Settings and relaunch".to_string())?;
   tap_port.store(
     tap.mach_port().as_concrete_TypeRef().cast(),
     Ordering::Release,
