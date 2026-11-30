@@ -636,7 +636,9 @@ fn configure_endpoint<T: UsbContext>(
   }
   #[cfg(target_os = "macos")]
   {
-    handle.detach_kernel_driver(endpoint.iface)?;
+    if handle.kernel_driver_active(endpoint.iface).unwrap_or(true) {
+      handle.detach_kernel_driver(endpoint.iface)?;
+    }
   }
   handle.claim_interface(endpoint.iface)?;
   handle.set_alternate_setting(endpoint.iface, endpoint.setting)?;

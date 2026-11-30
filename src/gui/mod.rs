@@ -201,6 +201,10 @@ impl MonitorApp {
       focus_handle: cx.focus_handle(),
     };
 
+    // On macOS, probing via rusb detaches/re-attaches the HID kernel driver,
+    // which re-enumerates the USB device and fires spurious hotplug events.
+    // Let macOS users trigger probes explicitly via Refresh instead.
+    #[cfg(not(target_os = "macos"))]
     app.trigger_probe();
     app.start_poller(cx);
     app
@@ -262,9 +266,12 @@ impl MonitorApp {
             if logs_changed && app.log_auto_scroll {
               app.pending_log_scroll = true;
             }
+            #[cfg(not(target_os = "macos"))]
             if usb_changed {
               app.trigger_probe();
             }
+            #[cfg(target_os = "macos")]
+            let _ = usb_changed;
             dirty = true;
           }
 
