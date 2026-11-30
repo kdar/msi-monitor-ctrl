@@ -218,8 +218,8 @@ impl MonitorApp {
         let keep_going = this.update(cx, |app, cx| {
           let mut dirty = false;
 
-          // 1. Drain tray menu actions
-          let mut quitting = false;
+          // 1. Drain tray menu actions & Ctrl+C shutdown signal
+          let mut quitting = crate::runtime::shutdown_requested();
           if let Some(tray) = &app.tray {
             for action in tray.drain_actions() {
               match action {
@@ -245,12 +245,7 @@ impl MonitorApp {
           if quitting {
             app.tray = None;
             app.runtime.shutdown();
-            cx.defer(|cx| {
-              for win in cx.windows() {
-                let _ = win.update(cx, |_, window, _| window.remove_window());
-              }
-              cx.quit();
-            });
+            cx.defer(|cx| cx.quit());
             return false;
           }
 
@@ -2308,6 +2303,7 @@ fn show_main_window_win32() {
 }
 
 pub fn run_gui() -> Result<(), Box<crate::errors::StdError>> {
+  crate::runtime::install_ctrlc_handler();
   let prefs = Preferences::load();
   let start_minimized = prefs.start_minimized;
 

@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -35,6 +37,27 @@ use crate::state::WrappedHotKeyManager;
 const SCREEN_EDGE_INTERVAL: Duration = Duration::from_millis(50);
 const AUTO_RELOAD_INTERVAL: Duration = Duration::from_millis(750);
 const MAX_LOGS: usize = 500;
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn shutdown_requested() -> bool {
+  SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
+}
+
+pub fn install_ctrlc_handler() {
+  install_ctrlc_handler_with_wake(None);
+}
+
+fn install_ctrlc_handler_with_wake(wake_tx: Option<mpsc::Sender<WorkerMsg>>) {
+  let _ = ctrlc::set_handler(move || {
+    if SHUTDOWN_REQUESTED.swap(true, Ordering::SeqCst) {
+      std::process::exit(130);
+    }
+    if let Some(tx) = &wake_tx {
+      let _ = tx.send(WorkerMsg::Command(RuntimeCommand::Shutdown));
+    }
+  });
+}
 
 #[cfg(all(test, target_os = "windows"))]
 mod script_tests;
@@ -500,6 +523,7 @@ fn pump_cli_once(loop_state: &mut CliLoopState, state: &AppState, wait: Duration
         },
       }
     },
+    Ok(WorkerMsg::Command(RuntimeCommand::Shutdown)) => return false,
     Ok(WorkerMsg::Command(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {},
     Err(mpsc::RecvTimeoutError::Disconnected) => return false,
   }
@@ -544,6 +568,7 @@ fn pump_cli_once(loop_state: &mut CliLoopState, state: &AppState, wait: Duration
 
 pub fn run_cli(cmd: &str) -> Result<(), Box<crate::errors::StdError>> {
   let (tx, rx) = mpsc::channel::<WorkerMsg>();
+  install_ctrlc_handler_with_wake(Some(tx.clone()));
 
   let hotkey_tx = tx.clone();
   GlobalHotKeyEvent::set_event_handler(Some(move |event| {
@@ -613,7 +638,7 @@ pub fn run_cli(cmd: &str) -> Result<(), Box<crate::errors::StdError>> {
   }
 
   tracing::info!("starting main loop");
-  loop {
+  while !shutdown_requested() {
     if !pump_cli_once(&mut cli_loop, &state, Duration::from_millis(50)) {
       break;
     }
@@ -633,6 +658,7 @@ pub fn run_cli(cmd: &str) -> Result<(), Box<crate::errors::StdError>> {
   }
 
   let _ = script.shutdown();
+  state.clear_registrations();
   Ok(())
 }
 

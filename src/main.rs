@@ -110,7 +110,7 @@ enum CliCommand {
 }
 
 impl Args {
-  #[cfg(any(target_os = "windows", test))]
+  #[cfg(test)]
   fn is_cli_mode(&self) -> bool {
     self.cmd.is_some() || self.command.is_some()
   }
@@ -301,7 +301,7 @@ fn run() -> Result<(), Box<StdError>> {
     unsafe {
       windows::Win32::System::Console::AllocConsole()?;
     }
-  } else if args.is_cli_mode() {
+  } else {
     unsafe {
       let _ = windows::Win32::System::Console::AttachConsole(
         windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
