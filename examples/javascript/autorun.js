@@ -1,8 +1,10 @@
+import ctrl from "ctrl:v2";
+
 try {
-  autorun();
-  // To launch a different program, use autorun("command.exe", ["--with", "--args"]).
+  ctrl.app.autorun();
+  // To launch a different program, use ctrl.app.autorun("command.exe", ["--with", "--args"]).
 } catch (error) {
   console.error(error);
-  msgbox("Error", String(error), "error", { Ok: [] });
-  exit(1);
+  ctrl.app.alert("Error", String(error), "error");
+  ctrl.app.exit(1);
 }

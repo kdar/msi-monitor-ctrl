@@ -120,5 +120,21 @@ impl mlua::UserData for device::MSIDevice {
           .map_err(mlua::ExternalError::into_lua_err)
       },
     );
+
+    methods.add_method_mut("info", |lua, this, ()| -> Result<mlua::Table, mlua::Error> {
+      let info = this.info();
+      let row = lua.create_table()?;
+      row.set("model_id", info.model_id)?;
+      row.set("model_name", info.model_name)?;
+      row.set("fw_version", info.fw_version)?;
+      row.set("uart_version", info.uart_version)?;
+      row.set("panel_name", info.panel_name)?;
+      row.set("current_input", info.current_input)?;
+      row.set("current_input_label", info.current_input_label)?;
+      row.set("current_kvm", info.current_kvm)?;
+      row.set("current_kvm_label", info.current_kvm_label)?;
+      row.set("supports_kvm", info.supports_kvm)?;
+      Ok(row)
+    });
   }
 }

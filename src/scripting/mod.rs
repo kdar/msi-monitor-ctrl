@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use crate::errors::StdError;
 use crate::mouse_hotkeys::MouseSink;
 use crate::state::AppState;
+use crate::state::ScriptEvent;
 
 mod host;
 mod javascript;
@@ -80,6 +81,20 @@ impl Script {
     match self {
       Self::Lua(script) => script.exit_code(),
       Self::JavaScript(script) => script.exit_code(),
+    }
+  }
+
+  pub(crate) fn dispatch_event(&self, event: &ScriptEvent) -> Result<(), String> {
+    match self {
+      Self::Lua(script) => script.dispatch_event(event),
+      Self::JavaScript(script) => script.dispatch_event(event),
+    }
+  }
+
+  pub(crate) fn shutdown(&self) -> Result<(), String> {
+    match self {
+      Self::Lua(script) => script.shutdown(),
+      Self::JavaScript(script) => script.shutdown(),
     }
   }
 }

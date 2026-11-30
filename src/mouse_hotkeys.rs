@@ -107,6 +107,17 @@ impl MouseHotkeys {
     self.pressed.clear();
   }
 
+  pub fn unregister(&mut self, name: &str) -> bool {
+    let Ok(hotkey) = MouseHotkey::parse(name) else {
+      return false;
+    };
+    let removed = self.bindings.remove(&hotkey).is_some();
+    if removed {
+      self.pressed.retain(|_, active| *active != Some(hotkey));
+    }
+    removed
+  }
+
   pub fn names(&self) -> Vec<String> {
     let mut names: Vec<String> = self.bindings.values().map(|(n, _)| n.clone()).collect();
     names.sort();

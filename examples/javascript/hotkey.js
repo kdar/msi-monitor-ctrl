@@ -1,17 +1,30 @@
+import ctrl from "ctrl:v2";
+
 function switchMonitor() {
-  const monitor = device_open(0x1462, 0x3fa4);
-  monitor.set_input(3);
-  monitor.set_kvm(2);
+  const monitor = ctrl.monitor.open();
+  monitor.setInput(3);
+  monitor.setKvm(2);
 }
 
-try {
-  register_hotkey("shift+control+alt+ArrowRight", switchMonitor);
-  // To also switch from a mouse side button, uncomment this line.
-  // register_mouse_hotkey("ctrl+shift+MouseBack", switchMonitor);
-} catch (error) {
-  console.error(error);
-  msgbox("Error", String(error), "error", { Ok: [] });
-  exit(1);
-}
+let hotkeyId;
+// let mouseId;
 
-main_loop();
+export default {
+  init() {
+    hotkeyId = ctrl.events.hotkey("shift+control+alt+ArrowRight");
+    // To also switch from a mouse side button, uncomment this line:
+    // mouseId = ctrl.events.mouseHotkey("ctrl+shift+MouseBack");
+  },
+
+  onHotkey(ev) {
+    if (ev.id === hotkeyId) {
+      switchMonitor();
+      // Unregister later if needed:
+      // ctrl.events.cancel(hotkeyId);
+    }
+  },
+
+  // onMouseHotkey(ev) {
+  //   if (ev.id === mouseId) switchMonitor();
+  // },
+};

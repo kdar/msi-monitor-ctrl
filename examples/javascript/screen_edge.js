@@ -1,17 +1,16 @@
-// The callback fires when the pointer enters an edge or corner.
-const vendorId = 0x1462;
-const productId = 0x3fa4;
+import ctrl from "ctrl:v2";
 
-try {
-  register_screen_edge((edge) => {
-    if (edge === "e" && device_is_connected(vendorId, productId)) {
-      device_open(vendorId, productId).set_kvm(2);
+let edgeId;
+
+// Fires when the pointer enters an edge or corner ("n", "s", "w", "e", "ne", "nw", "se", "sw").
+export default {
+  init() {
+    edgeId = ctrl.events.screenEdge();
+  },
+
+  onScreenEdge(ev) {
+    if (ev.id === edgeId && ev.edge === "e" && ctrl.monitor.isConnected()) {
+      ctrl.monitor.open().setKvm(2);
     }
-  });
-} catch (error) {
-  console.error(error);
-  msgbox("Error", String(error), "error", { Ok: [] });
-  exit(1);
-}
-
-main_loop();
+  },
+};

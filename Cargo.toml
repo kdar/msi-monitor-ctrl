@@ -11,7 +11,7 @@ keywords = ["msi", "monitor"]
 clap = { version = "4.6.10", features = ["derive"] }
 rusb = "0.9.4"
 mlua = { version = "0.12.3", features = ["lua55", "vendored", "send"] }
-rquickjs = "0.15"
+rquickjs = { version = "0.15", features = ["loader"] }
 global-hotkey = "0.10.0"
 nusb = { version = "0.2.9", features = [] }
 futures-lite = "2.6.1"

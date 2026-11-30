@@ -35,9 +35,9 @@ function register_hotkey(hotkey, callback) end
 ---@param callback fun(binding: string)
 function register_mouse_hotkey(hotkey, callback) end
 
----@param callback function
+---@param callback fun(status: "connected"|"disconnected", vendor_id: integer, product_id: integer)
 ---@return nil
-function register_hotplug(hotkey, callback) end
+function register_hotplug(callback) end
 
 ---@param callback fun(edge: "n"|"s"|"w"|"e"|"ne"|"nw"|"se"|"sw"): nil
 ---@return nil
@@ -60,7 +60,7 @@ function msgbox(title, message, level, buttoncfg) end
 ---@param app_path string? Optional app path to run. If not provided, will use what the command was run with.
 ---@param args string[]? Optional args to use. If not provided, will use what the command was run with.
 ---@return nil
-function autorun(cmd, app_path, args) end
+function autorun(app_path, args) end
 
 ---@param x number Absolute or relative x position.
 ---@param y number Absolute or relative y position.
@@ -180,9 +180,177 @@ function Device:get_panel_name() end
 ---@return integer|string
 function Device:get(feature) end
 
+---@class DeviceInfo
+---@field model_id integer?
+---@field model_name string?
+---@field fw_version string?
+---@field uart_version integer?
+---@field panel_name string?
+---@field current_input integer?
+---@field current_input_label string?
+---@field current_kvm integer?
+---@field current_kvm_label string?
+---@field supports_kvm boolean
+
+---Read a bundled summary of the monitor's model, firmware, panel, input, and KVM state.
+---@param self self
+---@return DeviceInfo
+function Device:info() end
+
 ---Write any monitor feature by command name (e.g. dev:set("brightness", 80)).
 ---@param self self
 ---@param feature string
 ---@param value integer
 ---@return nil
 function Device:set(feature, value) end
+
+-- =============================================================================
+-- API v2 (`local ctrl = require("ctrl:v2")` or `local ctrl = api.v2`)
+-- =============================================================================
+
+---@class HotkeyEventV2
+---@field id integer
+---@field binding string
+
+---@class MouseHotkeyEventV2
+---@field id integer
+---@field binding string
+
+---@class HotplugEventV2
+---@field id integer
+---@field status "connected"|"disconnected"
+---@field vendor_id integer
+---@field product_id integer
+
+---@class ScreenEdgeEventV2
+---@field id integer
+---@field edge "n"|"s"|"w"|"e"|"ne"|"nw"|"se"|"sw"
+
+---@class TimerEventV2
+---@field id integer
+
+---Return a `PluginV2` table from your script to handle events (all hooks are optional).
+---@class PluginV2
+---@field init? fun()
+---@field on_hotkey? fun(ev: HotkeyEventV2)
+---@field on_mouse_hotkey? fun(ev: MouseHotkeyEventV2)
+---@field on_hotplug? fun(ev: HotplugEventV2)
+---@field on_screen_edge? fun(ev: ScreenEdgeEventV2)
+---@field on_timer? fun(ev: TimerEventV2)
+---@field on_shutdown? fun()
+---@field [string] any
+
+---@class MonitorApiV2
+local MonitorApiV2 = {}
+
+---Open a monitor by USB VID/PID, or omit both to open the first detected monitor.
+---@param vendor_id? integer
+---@param product_id? integer
+---@return Device
+function MonitorApiV2.open(vendor_id, product_id) end
+
+---@return DiscoveredMonitor[]
+function MonitorApiV2.discover() end
+
+---Check if a specific monitor is connected, or omit both to check if any supported monitor is connected.
+---@param vendor_id? integer
+---@param product_id? integer
+---@return boolean
+function MonitorApiV2.is_connected(vendor_id, product_id) end
+
+---@return MonitorCommandInfo[]
+function MonitorApiV2.commands() end
+
+---@class EventsApiV2
+local EventsApiV2 = {}
+
+---@param combo string
+---@return integer id Subscription ID; pass to `events.cancel(id)` to unregister.
+function EventsApiV2.hotkey(combo) end
+
+---@param combo string
+---@return integer id Subscription ID; pass to `events.cancel(id)` to unregister.
+function EventsApiV2.mouse_hotkey(combo) end
+
+---@return integer id Subscription ID; pass to `events.cancel(id)` to unregister.
+function EventsApiV2.hotplug() end
+
+---@return integer id Subscription ID; pass to `events.cancel(id)` to unregister.
+function EventsApiV2.screen_edge() end
+
+---@param id integer
+function EventsApiV2.cancel(id) end
+
+---@class TimersApiV2
+local TimersApiV2 = {}
+
+---Emit a timer event (`on_timer({ id = id })`) every `min_ms` (or random interval `min_ms..max_ms`).
+---@param min_ms integer
+---@param max_ms? integer
+---@return integer id
+function TimersApiV2.every(min_ms, max_ms) end
+
+---@param id integer
+function TimersApiV2.cancel(id) end
+
+---@param ms integer
+function TimersApiV2.sleep(ms) end
+
+---@class InputApiV2
+local InputApiV2 = {}
+
+---@param key_str string
+---@param direction? "click"|"press"|"release"|"c"|"p"|"r" Defaults to "click".
+function InputApiV2.key(key_str, direction) end
+
+---@param x number
+---@param y number
+---@param seconds? number Defaults to 0.
+---@param mode? "abs"|"rel" Defaults to "abs".
+function InputApiV2.move_mouse(x, y, seconds, mode) end
+
+---@return integer width, integer height
+function InputApiV2.screen_size() end
+
+---@class AppApiV2
+local AppApiV2 = {}
+
+---@param code? integer Defaults to 0.
+function AppApiV2.exit(code) end
+
+---@param app_path? string
+---@param args? string[]
+function AppApiV2.autorun(app_path, args) end
+
+---@param title string
+---@param message string
+---@param level? "info"|"warning"|"error" Defaults to "info".
+function AppApiV2.alert(title, message, level) end
+
+---@class ProcessApiV2
+local ProcessApiV2 = {}
+
+---@param program string
+---@param args? string[]
+---@return integer
+function ProcessApiV2.exec(program, args) end
+
+---@class HostApiV2
+---@field os string
+---@field arch string
+---@field family string
+
+---@class ApiV2
+---@field monitor MonitorApiV2
+---@field events EventsApiV2
+---@field timers TimersApiV2
+---@field input InputApiV2
+---@field app AppApiV2
+---@field process ProcessApiV2
+---@field host HostApiV2
+
+---@class ApiNamespace
+---@field v2 ApiV2
+
+---@type ApiNamespace
+_G.api = {}

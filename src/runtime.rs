@@ -398,6 +398,120 @@ fn pump_macos_events() {
   }
 }
 
+struct CliLoopState {
+  rx: mpsc::Receiver<WorkerMsg>,
+  last_screen_edge: Option<&'static str>,
+  last_edge_check: Instant,
+  cached_displays: Vec<DisplayInfo>,
+  last_displays_refresh: Option<Instant>,
+}
+
+fn pump_cli_once(loop_state: &mut CliLoopState, state: &AppState, wait: Duration) -> bool {
+  #[cfg(target_os = "windows")]
+  pump_windows_messages();
+  #[cfg(target_os = "macos")]
+  pump_macos_events();
+
+  match loop_state.rx.recv_timeout(wait) {
+    Ok(WorkerMsg::Hotkey(hk_event)) => {
+      if hk_event.state == HotKeyState::Released {
+        let binding = state
+          .hotkeys
+          .lock()
+          .unwrap()
+          .iter()
+          .find(|(key, _)| key.id() == hk_event.id())
+          .map(|(key, (_, callback))| (key.to_string(), callback.clone()));
+        if let Some((key, callback)) = binding
+          && let Err(err) = callback(key)
+        {
+          tracing::error!("hotkey callback: {err}");
+        }
+      }
+    },
+    Ok(WorkerMsg::Mouse(input)) => {
+      let binding = state.mouse_hotkeys.lock().unwrap().on_input(input);
+      if let Some((name, callback)) = binding
+        && let Err(err) = callback(name)
+      {
+        tracing::error!("mouse hotkey callback: {err}");
+      }
+    },
+    Ok(WorkerMsg::Hotplug(hotplug_event)) => {
+      let hotplug = state.hotplug.lock().unwrap().clone();
+      if let HotplugEvent::Connected(_) = hotplug_event {
+        let device_state = device_query::DeviceState::new();
+        let keys = device_state.get_keys();
+        let mut enigo = state.enigo.lock().unwrap();
+        for (dq_key, enigo_key) in MODIFIER_RELEASES {
+          if keys.contains(dq_key)
+            && let Err(e) = enigo.0.key(*enigo_key, Direction::Release)
+          {
+            tracing::error!("simulate key release {enigo_key:?}: {e}");
+          }
+        }
+      }
+      match hotplug_event {
+        HotplugEvent::Connected(d) => {
+          if let Some(cb) = hotplug
+            && let Err(err) = cb(("connected", d.vendor_id(), d.product_id()))
+          {
+            tracing::error!("hotplug connected callback: {err}");
+          }
+          state.devices.lock().unwrap().insert(d.id(), d);
+        },
+        HotplugEvent::Disconnected(id) => {
+          if let Some(d) = state.devices.lock().unwrap().remove(&id)
+            && let Some(cb) = hotplug
+            && let Err(err) = cb(("disconnected", d.vendor_id(), d.product_id()))
+          {
+            tracing::error!("hotplug disconnected callback: {err}");
+          }
+        },
+      }
+    },
+    Ok(WorkerMsg::Command(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {},
+    Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+  }
+
+  if state.screen_edge.lock().unwrap().is_some()
+    && loop_state.last_edge_check.elapsed() >= SCREEN_EDGE_INTERVAL
+  {
+    loop_state.last_edge_check = Instant::now();
+    let needs_refresh = loop_state
+      .last_displays_refresh
+      .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+    if needs_refresh {
+      if let Ok(d) = DisplayInfo::all() {
+        loop_state.cached_displays = d;
+      }
+      loop_state.last_displays_refresh = Some(Instant::now());
+    }
+    let edge = match MousePos::get_mouse_position() {
+      MousePos::Position {
+        x,
+        y,
+      } => find_screen_edge(&loop_state.cached_displays, x, y),
+      MousePos::Error => None,
+    };
+    if edge != loop_state.last_screen_edge {
+      let callback = state.screen_edge.lock().unwrap().clone();
+      if let Some(e) = edge
+        && let Some(cb) = callback
+        && let Err(err) = cb(e)
+      {
+        tracing::error!("screen_edge callback: {err}");
+      }
+      loop_state.last_screen_edge = edge;
+    }
+  }
+
+  let _ = state.intervals.poll(|err| {
+    tracing::error!("interval callback: {err}");
+  });
+  true
+}
+
 pub fn run_cli(cmd: &str) -> Result<(), Box<crate::errors::StdError>> {
   let (tx, rx) = mpsc::channel::<WorkerMsg>();
 
@@ -427,6 +541,8 @@ pub fn run_cli(cmd: &str) -> Result<(), Box<crate::errors::StdError>> {
     hk_manager: Arc::new(Mutex::new(WrappedHotKeyManager(hotkeys_manager))),
     hotplug: Arc::new(Mutex::new(None)),
     screen_edge: Arc::new(Mutex::new(None)),
+    event_subscriptions: Default::default(),
+    event_queue: Default::default(),
     intervals: Default::default(),
     devices: Arc::new(Mutex::new(
       nusb::list_devices()
@@ -440,6 +556,14 @@ pub fn run_cli(cmd: &str) -> Result<(), Box<crate::errors::StdError>> {
     ))),
   };
 
+  let mut cli_loop = CliLoopState {
+    rx,
+    last_screen_edge: None,
+    last_edge_check: Instant::now(),
+    cached_displays: Vec::new(),
+    last_displays_refresh: None,
+  };
+
   let mouse_tx = tx.clone();
   let mouse_sink: MouseSink = Arc::new(move |input| {
     let _ = mouse_tx.send(WorkerMsg::Mouse(input));
@@ -447,130 +571,38 @@ pub fn run_cli(cmd: &str) -> Result<(), Box<crate::errors::StdError>> {
 
   let script = crate::scripting::load_cli(cmd, &state, &mouse_sink)?;
   if let Some(code) = script.exit_code() {
+    let _ = script.shutdown();
     state.clear_registrations();
     drop(script);
     std::process::exit(code);
   }
   if !script.run_loop_requested() {
+    let _ = script.shutdown();
+    state.clear_registrations();
     return Ok(());
   }
 
   tracing::info!("starting main loop");
-  let mut last_screen_edge: Option<&'static str> = None;
-  let mut last_edge_check = Instant::now();
-  let mut cached_displays: Vec<DisplayInfo> = Vec::new();
-  let mut last_displays_refresh: Option<Instant> = None;
-
   loop {
-    #[cfg(target_os = "windows")]
-    pump_windows_messages();
-    #[cfg(target_os = "macos")]
-    pump_macos_events();
-
-    match rx.recv_timeout(Duration::from_millis(50)) {
-      Ok(WorkerMsg::Hotkey(hk_event)) => {
-        if hk_event.state == HotKeyState::Released {
-          let binding = state
-            .hotkeys
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(key, _)| key.id() == hk_event.id())
-            .map(|(key, (_, callback))| (key.to_string(), callback.clone()));
-          if let Some((key, callback)) = binding
-            && let Err(err) = callback(key)
-          {
-            tracing::error!("hotkey callback: {err}");
-          }
-        }
-      },
-      Ok(WorkerMsg::Mouse(input)) => {
-        let binding = state.mouse_hotkeys.lock().unwrap().on_input(input);
-        if let Some((name, callback)) = binding
-          && let Err(err) = callback(name)
-        {
-          tracing::error!("mouse hotkey callback: {err}");
-        }
-      },
-      Ok(WorkerMsg::Hotplug(hotplug_event)) => {
-        let hotplug = state.hotplug.lock().unwrap().clone();
-        if let HotplugEvent::Connected(_) = hotplug_event {
-          let device_state = device_query::DeviceState::new();
-          let keys = device_state.get_keys();
-          let mut enigo = state.enigo.lock().unwrap();
-          for (dq_key, enigo_key) in MODIFIER_RELEASES {
-            if keys.contains(dq_key)
-              && let Err(e) = enigo.0.key(*enigo_key, Direction::Release)
-            {
-              tracing::error!("simulate key release {enigo_key:?}: {e}");
-            }
-          }
-        }
-        match hotplug_event {
-          HotplugEvent::Connected(d) => {
-            if let Some(cb) = hotplug
-              && let Err(err) = cb(("connected", d.vendor_id(), d.product_id()))
-            {
-              tracing::error!("hotplug connected callback: {err}");
-            }
-            state.devices.lock().unwrap().insert(d.id(), d);
-          },
-          HotplugEvent::Disconnected(id) => {
-            if let Some(d) = state.devices.lock().unwrap().remove(&id)
-              && let Some(cb) = hotplug
-              && let Err(err) = cb(("disconnected", d.vendor_id(), d.product_id()))
-            {
-              tracing::error!("hotplug disconnected callback: {err}");
-            }
-          },
-        }
-      },
-      Ok(WorkerMsg::Command(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {},
-      Err(mpsc::RecvTimeoutError::Disconnected) => break,
+    if !pump_cli_once(&mut cli_loop, &state, Duration::from_millis(50)) {
+      break;
     }
 
-    if state.screen_edge.lock().unwrap().is_some()
-      && last_edge_check.elapsed() >= SCREEN_EDGE_INTERVAL
-    {
-      last_edge_check = Instant::now();
-      let needs_refresh =
-        last_displays_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-      if needs_refresh {
-        if let Ok(d) = DisplayInfo::all() {
-          cached_displays = d;
-        }
-        last_displays_refresh = Some(Instant::now());
-      }
-      let edge = match MousePos::get_mouse_position() {
-        MousePos::Position {
-          x,
-          y,
-        } => find_screen_edge(&cached_displays, x, y),
-        MousePos::Error => None,
-      };
-      if edge != last_screen_edge {
-        let callback = state.screen_edge.lock().unwrap().clone();
-        if let Some(e) = edge
-          && let Some(cb) = callback
-          && let Err(err) = cb(e)
-        {
-          tracing::error!("screen_edge callback: {err}");
-        }
-        last_screen_edge = edge;
+    for event in state.drain_events() {
+      if let Err(err) = script.dispatch_event(&event) {
+        tracing::error!("plugin event error: {err}");
       }
     }
-
-    let _ = state.intervals.poll(|err| {
-      tracing::error!("interval callback: {err}");
-    });
 
     if let Some(code) = script.exit_code() {
+      let _ = script.shutdown();
       state.clear_registrations();
       drop(script);
       std::process::exit(code);
     }
   }
 
+  let _ = script.shutdown();
   Ok(())
 }
 
@@ -591,14 +623,270 @@ fn pump_windows_messages() {
   }
 }
 
+struct WorkerLoopState {
+  rx: mpsc::Receiver<WorkerMsg>,
+  paused: bool,
+  auto_reload: bool,
+  script_path: Option<PathBuf>,
+  status: ScriptStatus,
+  last_mtime: Option<SystemTime>,
+  last_screen_edge: Option<&'static str>,
+  last_edge_check: Instant,
+  last_reload_check: Instant,
+  cached_displays: Vec<DisplayInfo>,
+  last_displays_refresh: Option<Instant>,
+  pending_cmd: Option<RuntimeCommand>,
+}
+
+fn pump_worker_once(
+  w: &mut WorkerLoopState,
+  state: &AppState,
+  logs: &Arc<Mutex<VecDeque<LogEntry>>>,
+  snapshot: &Arc<Mutex<RuntimeSnapshot>>,
+  wait: Duration,
+) -> bool {
+  #[cfg(target_os = "windows")]
+  pump_windows_messages();
+
+  match w.rx.recv_timeout(wait) {
+    Ok(WorkerMsg::Command(cmd)) => match cmd {
+      RuntimeCommand::SetPaused(p) => {
+        w.paused = p;
+        if matches!(w.status, ScriptStatus::Running | ScriptStatus::Paused) {
+          w.status = if w.paused {
+            ScriptStatus::Paused
+          } else {
+            ScriptStatus::Running
+          };
+        }
+        record_log(
+          logs,
+          snapshot,
+          LogKind::Event,
+          if w.paused {
+            "Script paused".into()
+          } else {
+            "Script resumed".into()
+          },
+        );
+        sync_snapshot(snapshot, state, &w.script_path, w.status.clone(), None);
+      },
+      RuntimeCommand::SetAutoReload(enabled) => {
+        w.auto_reload = enabled;
+      },
+      other => {
+        w.pending_cmd = Some(other);
+        return false;
+      },
+    },
+    Ok(WorkerMsg::Hotkey(hk_event)) => {
+      if !w.paused && hk_event.state == HotKeyState::Released {
+        let matched = {
+          let hk = state.hotkeys.lock().unwrap();
+          hk.iter()
+            .find(|(k, _)| k.id() == hk_event.id())
+            .map(|(k, (name, cb))| (k.to_string(), name.clone(), cb.clone()))
+        };
+        if let Some((hk_str, name, cb)) = matched {
+          record_log(logs, snapshot, LogKind::Event, format!("Hotkey: {name}"));
+          if let Err(err) = cb(hk_str) {
+            record_log(
+              logs,
+              snapshot,
+              LogKind::Error,
+              format!("Hotkey callback error ({name}): {err}"),
+            );
+          }
+        }
+      }
+    },
+    Ok(WorkerMsg::Mouse(input)) => {
+      if !w.paused {
+        let binding = state.mouse_hotkeys.lock().unwrap().on_input(input);
+        if let Some((name, cb)) = binding {
+          record_log(
+            logs,
+            snapshot,
+            LogKind::Event,
+            format!("Mouse hotkey: {name}"),
+          );
+          if let Err(err) = cb(name.clone()) {
+            record_log(
+              logs,
+              snapshot,
+              LogKind::Error,
+              format!("Mouse hotkey error ({name}): {err}"),
+            );
+          }
+        }
+      }
+    },
+    Ok(WorkerMsg::Hotplug(hotplug_event)) => {
+      if let HotplugEvent::Connected(_) = hotplug_event {
+        let device_state = device_query::DeviceState::new();
+        let keys = device_state.get_keys();
+        let mut enigo = state.enigo.lock().unwrap();
+        for (dq_key, enigo_key) in MODIFIER_RELEASES {
+          if keys.contains(dq_key) {
+            let _ = enigo.0.key(*enigo_key, Direction::Release);
+          }
+        }
+      }
+
+      let summary = match &hotplug_event {
+        HotplugEvent::Connected(d) => format!(
+          "USB connected: 0x{:04x}:0x{:04x} ({})",
+          d.vendor_id(),
+          d.product_id(),
+          d.product_string().unwrap_or("Unknown")
+        ),
+        HotplugEvent::Disconnected(id) => {
+          let devices = state.devices.lock().unwrap();
+          if let Some(d) = devices.get(id) {
+            format!(
+              "USB disconnected: 0x{:04x}:0x{:04x} ({})",
+              d.vendor_id(),
+              d.product_id(),
+              d.product_string().unwrap_or("Unknown")
+            )
+          } else {
+            "USB device disconnected".into()
+          }
+        },
+      };
+      record_log(logs, snapshot, LogKind::Event, summary.clone());
+
+      let cb = if w.paused {
+        None
+      } else {
+        state.hotplug.lock().unwrap().clone()
+      };
+
+      match hotplug_event {
+        HotplugEvent::Connected(d) => {
+          if let Some(cb) = cb
+            && let Err(err) = cb(("connected", d.vendor_id(), d.product_id()))
+          {
+            record_log(
+              logs,
+              snapshot,
+              LogKind::Error,
+              format!("Hotplug connected error: {err}"),
+            );
+          }
+          state.devices.lock().unwrap().insert(d.id(), d);
+        },
+        HotplugEvent::Disconnected(id) => {
+          let removed = state.devices.lock().unwrap().remove(&id);
+          if let Some(d) = removed
+            && let Some(cb) = cb
+            && let Err(err) = cb(("disconnected", d.vendor_id(), d.product_id()))
+          {
+            record_log(
+              logs,
+              snapshot,
+              LogKind::Error,
+              format!("Hotplug disconnected error: {err}"),
+            );
+          }
+        },
+      }
+      sync_snapshot(
+        snapshot,
+        state,
+        &w.script_path,
+        w.status.clone(),
+        Some(summary),
+      );
+    },
+    Err(mpsc::RecvTimeoutError::Timeout) => {},
+    Err(mpsc::RecvTimeoutError::Disconnected) => {
+      w.pending_cmd = Some(RuntimeCommand::Shutdown);
+      return false;
+    },
+  }
+
+  if !w.paused {
+    if state.screen_edge.lock().unwrap().is_some()
+      && w.last_edge_check.elapsed() >= SCREEN_EDGE_INTERVAL
+    {
+      w.last_edge_check = Instant::now();
+      let needs_refresh = w
+        .last_displays_refresh
+        .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+      if needs_refresh {
+        if let Ok(d) = DisplayInfo::all() {
+          w.cached_displays = d;
+        }
+        w.last_displays_refresh = Some(Instant::now());
+      }
+
+      let edge = match MousePos::get_mouse_position() {
+        MousePos::Position {
+          x,
+          y,
+        } => find_screen_edge(&w.cached_displays, x, y),
+        MousePos::Error => None,
+      };
+      if edge != w.last_screen_edge {
+        let callback = state.screen_edge.lock().unwrap().clone();
+        if let Some(e) = edge
+          && let Some(cb) = callback
+        {
+          record_log(logs, snapshot, LogKind::Event, format!("Screen edge: {e}"));
+          if let Err(err) = cb(e) {
+            record_log(
+              logs,
+              snapshot,
+              LogKind::Error,
+              format!("Screen edge error: {err}"),
+            );
+          }
+        }
+        w.last_screen_edge = edge;
+      }
+    }
+
+    state.intervals.poll(|err| {
+      record_log(
+        logs,
+        snapshot,
+        LogKind::Error,
+        format!("Interval callback error: {err}"),
+      );
+    });
+  }
+
+  if w.auto_reload
+    && w.last_reload_check.elapsed() >= AUTO_RELOAD_INTERVAL
+    && let Some(path) = &w.script_path
+  {
+    w.last_reload_check = Instant::now();
+    let current_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    if current_mtime.is_some() && current_mtime != w.last_mtime {
+      record_log(
+        logs,
+        snapshot,
+        LogKind::Event,
+        "Detected script change — auto-reloading".into(),
+      );
+      w.pending_cmd = Some(RuntimeCommand::Reload);
+      return false;
+    }
+  }
+
+  sync_snapshot(snapshot, state, &w.script_path, w.status.clone(), None);
+  true
+}
+
 fn run_worker(
   rx: mpsc::Receiver<WorkerMsg>,
   tx: mpsc::Sender<WorkerMsg>,
   hk_manager: Option<Arc<Mutex<WrappedHotKeyManager>>>,
   snapshot: Arc<Mutex<RuntimeSnapshot>>,
   logs: Arc<Mutex<VecDeque<LogEntry>>>,
-  mut script_path: Option<PathBuf>,
-  mut auto_reload: bool,
+  script_path: Option<PathBuf>,
+  auto_reload: bool,
 ) {
   let hk_manager = match hk_manager {
     Some(m) => m,
@@ -640,6 +928,8 @@ fn run_worker(
     hk_manager,
     hotplug: Arc::new(Mutex::new(None)),
     screen_edge: Arc::new(Mutex::new(None)),
+    event_subscriptions: Default::default(),
+    event_queue: Default::default(),
     intervals: Default::default(),
     devices: Arc::new(Mutex::new(devices)),
     enigo: Arc::new(Mutex::new(WrappedEnigo(enigo))),
@@ -650,285 +940,104 @@ fn run_worker(
     let _ = mouse_tx.send(WorkerMsg::Mouse(input));
   });
 
-  let mut paused = false;
-  let (mut script, mut status, mut last_mtime) =
-    load_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
-  sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
+  let mut worker = WorkerLoopState {
+    rx,
+    paused: false,
+    auto_reload,
+    script_path,
+    status: ScriptStatus::NoScript,
+    last_mtime: None,
+    last_screen_edge: None,
+    last_edge_check: Instant::now(),
+    last_reload_check: Instant::now(),
+    cached_displays: Vec::new(),
+    last_displays_refresh: None,
+    pending_cmd: None,
+  };
 
-  let mut last_screen_edge: Option<&'static str> = None;
-  let mut last_edge_check = Instant::now();
-  let mut last_reload_check = Instant::now();
-  let mut cached_displays: Vec<DisplayInfo> = Vec::new();
-  let mut last_displays_refresh: Option<Instant> = None;
-
-  loop {
-    #[cfg(target_os = "windows")]
-    pump_windows_messages();
-
-    let wait = Duration::from_millis(50);
-    match rx.recv_timeout(wait) {
-      Ok(WorkerMsg::Command(cmd)) => match cmd {
-        RuntimeCommand::Load(new_path) => {
-          script_path = new_path;
-          drop(script.take());
-          let (loaded, new_status, mtime) =
-            load_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
-          script = loaded;
-          status = new_status;
-          last_mtime = mtime;
-          sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
-        },
-        RuntimeCommand::Reload => {
-          drop(script.take());
-          let (loaded, new_status, mtime) =
-            load_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
-          script = loaded;
-          status = new_status;
-          last_mtime = mtime;
-          sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
-        },
-        RuntimeCommand::SetPaused(p) => {
-          paused = p;
-          if matches!(status, ScriptStatus::Running | ScriptStatus::Paused) {
-            status = if paused {
-              ScriptStatus::Paused
-            } else {
-              ScriptStatus::Running
-            };
-          }
-          record_log(
-            &logs,
-            &snapshot,
-            LogKind::Event,
-            if paused {
-              "Script paused".into()
-            } else {
-              "Script resumed".into()
-            },
-          );
-          sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
-        },
-        RuntimeCommand::SetAutoReload(enabled) => {
-          auto_reload = enabled;
-        },
-        RuntimeCommand::Shutdown => {
-          drop(script.take());
-          state.clear_registrations();
-          break;
-        },
-      },
-      Ok(WorkerMsg::Hotkey(hk_event)) => {
-        if paused || hk_event.state != HotKeyState::Released {
-          continue;
-        }
-        let matched = {
-          let hk = state.hotkeys.lock().unwrap();
-          hk.iter()
-            .find(|(k, _)| k.id() == hk_event.id())
-            .map(|(k, (name, cb))| (k.to_string(), name.clone(), cb.clone()))
-        };
-        if let Some((hk_str, name, cb)) = matched {
-          record_log(&logs, &snapshot, LogKind::Event, format!("Hotkey: {name}"));
-          if let Err(err) = cb(hk_str) {
-            record_log(
-              &logs,
-              &snapshot,
-              LogKind::Error,
-              format!("Hotkey callback error ({name}): {err}"),
-            );
-          }
-        }
-      },
-      Ok(WorkerMsg::Mouse(input)) => {
-        if paused {
-          continue;
-        }
-        let binding = state.mouse_hotkeys.lock().unwrap().on_input(input);
-        if let Some((name, cb)) = binding {
-          record_log(
-            &logs,
-            &snapshot,
-            LogKind::Event,
-            format!("Mouse hotkey: {name}"),
-          );
-          if let Err(err) = cb(name.clone()) {
-            record_log(
-              &logs,
-              &snapshot,
-              LogKind::Error,
-              format!("Mouse hotkey error ({name}): {err}"),
-            );
-          }
-        }
-      },
-      Ok(WorkerMsg::Hotplug(hotplug_event)) => {
-        if let HotplugEvent::Connected(_) = hotplug_event {
-          let device_state = device_query::DeviceState::new();
-          let keys = device_state.get_keys();
-          let mut enigo = state.enigo.lock().unwrap();
-          for (dq_key, enigo_key) in MODIFIER_RELEASES {
-            if keys.contains(dq_key) {
-              let _ = enigo.0.key(*enigo_key, Direction::Release);
-            }
-          }
-        }
-
-        let summary = match &hotplug_event {
-          HotplugEvent::Connected(d) => format!(
-            "USB connected: 0x{:04x}:0x{:04x} ({})",
-            d.vendor_id(),
-            d.product_id(),
-            d.product_string().unwrap_or("Unknown")
-          ),
-          HotplugEvent::Disconnected(id) => {
-            let devices = state.devices.lock().unwrap();
-            if let Some(d) = devices.get(id) {
-              format!(
-                "USB disconnected: 0x{:04x}:0x{:04x} ({})",
-                d.vendor_id(),
-                d.product_id(),
-                d.product_string().unwrap_or("Unknown")
-              )
-            } else {
-              "USB device disconnected".into()
-            }
-          },
-        };
-        record_log(&logs, &snapshot, LogKind::Event, summary.clone());
-
-        let cb = if paused {
-          None
-        } else {
-          state.hotplug.lock().unwrap().clone()
-        };
-
-        match hotplug_event {
-          HotplugEvent::Connected(d) => {
-            if let Some(cb) = cb
-              && let Err(err) = cb(("connected", d.vendor_id(), d.product_id()))
-            {
-              record_log(
-                &logs,
-                &snapshot,
-                LogKind::Error,
-                format!("Hotplug connected error: {err}"),
-              );
-            }
-            state.devices.lock().unwrap().insert(d.id(), d);
-          },
-          HotplugEvent::Disconnected(id) => {
-            let removed = state.devices.lock().unwrap().remove(&id);
-            if let Some(d) = removed
-              && let Some(cb) = cb
-              && let Err(err) = cb(("disconnected", d.vendor_id(), d.product_id()))
-            {
-              record_log(
-                &logs,
-                &snapshot,
-                LogKind::Error,
-                format!("Hotplug disconnected error: {err}"),
-              );
-            }
-          },
-        }
-        sync_snapshot(
-          &snapshot,
-          &state,
-          &script_path,
-          status.clone(),
-          Some(summary),
-        );
-      },
-      Err(mpsc::RecvTimeoutError::Timeout) => {},
-      Err(mpsc::RecvTimeoutError::Disconnected) => {
-        drop(script.take());
-        state.clear_registrations();
-        break;
-      },
-    }
-
-    if !paused {
-      if state.screen_edge.lock().unwrap().is_some()
-        && last_edge_check.elapsed() >= SCREEN_EDGE_INTERVAL
-      {
-        last_edge_check = Instant::now();
-        let needs_refresh =
-          last_displays_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-        if needs_refresh {
-          if let Ok(d) = DisplayInfo::all() {
-            cached_displays = d;
-          }
-          last_displays_refresh = Some(Instant::now());
-        }
-
-        let edge = match MousePos::get_mouse_position() {
-          MousePos::Position {
-            x,
-            y,
-          } => find_screen_edge(&cached_displays, x, y),
-          MousePos::Error => None,
-        };
-        if edge != last_screen_edge {
-          let callback = state.screen_edge.lock().unwrap().clone();
-          if let Some(e) = edge
-            && let Some(cb) = callback
-          {
-            record_log(
-              &logs,
-              &snapshot,
-              LogKind::Event,
-              format!("Screen edge: {e}"),
-            );
-            if let Err(err) = cb(e) {
-              record_log(
-                &logs,
-                &snapshot,
-                LogKind::Error,
-                format!("Screen edge error: {err}"),
-              );
-            }
-          }
-          last_screen_edge = edge;
-        }
-      }
-
-      state.intervals.poll(|err| {
+  let unload_script = |script: &mut Option<Script>| {
+    if let Some(active) = script.take() {
+      if let Err(err) = active.shutdown() {
         record_log(
           &logs,
           &snapshot,
           LogKind::Error,
-          format!("Interval callback error: {err}"),
+          format!("Plugin shutdown error: {err}"),
         );
-      });
+      }
+      drop(active);
     }
-    if let Some(code) = script.as_ref().and_then(Script::exit_code)
-      && let Some(script) = script.take()
-    {
-      status = finish_script(script, code, &state, &logs, &snapshot);
-    }
-    // Reload after settling any exit requested by the current script.
-    if auto_reload
-      && last_reload_check.elapsed() >= AUTO_RELOAD_INTERVAL
-      && let Some(path) = &script_path
-    {
-      last_reload_check = Instant::now();
-      let current_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-      if current_mtime.is_some() && current_mtime != last_mtime {
-        record_log(
-          &logs,
-          &snapshot,
-          LogKind::Event,
-          "Detected script change — auto-reloading".into(),
-        );
-        drop(script.take());
-        let (loaded, new_status, mtime) =
-          load_script(&script_path, &state, &mouse_sink, &logs, &snapshot, paused);
-        script = loaded;
-        status = new_status;
-        last_mtime = mtime;
+  };
+
+  let run_load = |w: &mut WorkerLoopState| -> Option<Script> {
+    let (loaded, new_status, mtime) = load_script(
+      &w.script_path,
+      &state,
+      &mouse_sink,
+      &logs,
+      &snapshot,
+      w.paused,
+    );
+    w.status = new_status;
+    w.last_mtime = mtime;
+    sync_snapshot(&snapshot, &state, &w.script_path, w.status.clone(), None);
+    loaded
+  };
+
+  let mut script = run_load(&mut worker);
+
+  loop {
+    if let Some(cmd) = worker.pending_cmd.take() {
+      match cmd {
+        RuntimeCommand::Load(new_path) => {
+          worker.script_path = new_path;
+          unload_script(&mut script);
+          script = run_load(&mut worker);
+          continue;
+        },
+        RuntimeCommand::Reload => {
+          unload_script(&mut script);
+          script = run_load(&mut worker);
+          continue;
+        },
+        RuntimeCommand::Shutdown => {
+          unload_script(&mut script);
+          state.clear_registrations();
+          break;
+        },
+        RuntimeCommand::SetPaused(_) | RuntimeCommand::SetAutoReload(_) => {},
       }
     }
 
-    sync_snapshot(&snapshot, &state, &script_path, status.clone(), None);
+    pump_worker_once(&mut worker, &state, &logs, &snapshot, Duration::from_millis(50));
+
+    if !worker.paused
+      && let Some(active) = &script
+    {
+      for event in state.drain_events() {
+        if let Err(err) = active.dispatch_event(&event) {
+          record_log(
+            &logs,
+            &snapshot,
+            LogKind::Error,
+            format!("Plugin event error: {err}"),
+          );
+        }
+      }
+    }
+
+    if let Some(code) = script.as_ref().and_then(Script::exit_code)
+      && let Some(finished) = script.take()
+    {
+      let _ = finished.shutdown();
+      worker.status = finish_script(finished, code, &state, &logs, &snapshot);
+      sync_snapshot(
+        &snapshot,
+        &state,
+        &worker.script_path,
+        worker.status.clone(),
+        None,
+      );
+    }
   }
 }

@@ -1,22 +1,21 @@
-local error_handler = function(err)
-  print("ERROR:", err)
-  msgbox("Error", tostring(err), "error", {Ok={}})
-  os.exit(1)
+local ctrl = require("ctrl:v2")
+
+---@type PluginV2
+local M = {}
+
+local edge_id
+
+-- `ev.edge` is one of: "n", "s", "w", "e", "ne", "nw", "se", "sw".
+-- Fires once when the mouse enters an edge/corner; it does not repeat
+-- while the mouse stays in the same zone.
+function M.init()
+  edge_id = ctrl.events.screen_edge()
 end
 
--- Argument is one of: "n", "s", "w", "e", "ne", "nw", "se", "sw".
--- The callback fires once when the mouse enters an edge/corner; it does
--- not repeat while the mouse stays in the same zone.
-local edge_callback = function(edge)
-  if not device_is_connected(0x1462, 0x3fa4) then
-    return
-  end
-  local dev = device_open(0x1462, 0x3fa4)
-  if edge == 'e' then
-    dev:set_kvm(2)
+function M.on_screen_edge(ev)
+  if ev.id == edge_id and ev.edge == "e" and ctrl.monitor.is_connected() then
+    ctrl.monitor.open():set_kvm(2)
   end
 end
 
-xpcall(register_screen_edge, error_handler, edge_callback)
-
-main_loop()
+return M

@@ -1,10 +1,12 @@
-local error_handler = function(err)
+local ctrl = require("ctrl:v2")
+
+local function error_handler(err)
   print("ERROR:", err)
-  msgbox("Error", tostring(err), "error", {Ok={}})
-  os.exit(1)
+  ctrl.app.alert("Error", tostring(err), "error")
+  ctrl.app.exit(1)
 end
 
-xpcall(autorun, error_handler)
+xpcall(ctrl.app.autorun, error_handler)
 
--- Or
--- xpcall(autorun, error_handler, "command.exe --with --args")
+-- Or launch a specific executable with arguments:
+-- xpcall(ctrl.app.autorun, error_handler, "command.exe", { "--with", "--args" })

@@ -1,17 +1,35 @@
-local callback = function()
-  local dev = device_open(0x1462, 0x3fa4)
+local ctrl = require("ctrl:v2")
+
+---@type PluginV2
+local M = {}
+
+local hotkey_id
+-- local mouse_id
+
+local function switch_monitor()
+  local dev = ctrl.monitor.open()
   dev:set_input(3)
   dev:set_kvm(2)
 end
 
-local error_handler = function(err)
-  print("ERROR:", err)
-  msgbox("Error", tostring(err), "error", {Ok={}})
-  os.exit(1)
+function M.init()
+  hotkey_id = ctrl.events.hotkey("shift+control+alt+ArrowRight")
+  -- To also switch from a mouse side button, uncomment this line:
+  -- mouse_id = ctrl.events.mouse_hotkey("ctrl+shift+MouseBack")
 end
 
-xpcall(register_hotkey, error_handler, "shift+control+alt+ArrowRight", callback)
--- To also switch from a mouse side button, uncomment this line.
--- xpcall(register_mouse_hotkey, error_handler, "ctrl+shift+MouseBack", callback)
+function M.on_hotkey(ev)
+  if ev.id == hotkey_id then
+    switch_monitor()
+    -- Unregister later if needed:
+    -- ctrl.events.cancel(hotkey_id)
+  end
+end
 
-main_loop()
+-- function M.on_mouse_hotkey(ev)
+--   if ev.id == mouse_id then
+--     switch_monitor()
+--   end
+-- end
+
+return M

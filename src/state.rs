@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -14,6 +15,7 @@ use nusb::DeviceInfo;
 
 use crate::errors::StdError;
 use crate::mouse_hotkeys::MouseHotkeys;
+use crate::mouse_hotkeys::MouseSink;
 use crate::scripting::Callback;
 
 pub struct WrappedHotKeyManager(pub GlobalHotKeyManager);
@@ -28,6 +30,43 @@ unsafe impl Send for WrappedEnigo {}
 #[cfg(target_os = "windows")]
 unsafe impl Sync for WrappedEnigo {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScriptEvent {
+  Hotkey {
+    id: usize,
+    binding: String,
+  },
+  Mouse {
+    id: usize,
+    binding: String,
+  },
+  Hotplug {
+    id: usize,
+    status: &'static str,
+    vendor_id: u16,
+    product_id: u16,
+  },
+  ScreenEdge {
+    id: usize,
+    edge: &'static str,
+  },
+  Timer {
+    id: usize,
+  },
+}
+
+pub enum EventSubscription {
+  Hotkey(HotKey),
+  Mouse(String),
+  Hotplug(Callback<(&'static str, u16, u16)>),
+  ScreenEdge(Callback<&'static str>),
+}
+
+fn next_event_id() -> usize {
+  static NEXT_EVENT_ID: AtomicUsize = AtomicUsize::new(1);
+  NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 pub struct AppState {
   pub hotkeys: Arc<Mutex<HashMap<HotKey, (String, Callback<String>)>>>,
@@ -35,6 +74,8 @@ pub struct AppState {
   pub hk_manager: Arc<Mutex<WrappedHotKeyManager>>,
   pub hotplug: Arc<Mutex<Option<Callback<(&'static str, u16, u16)>>>>,
   pub screen_edge: Arc<Mutex<Option<Callback<&'static str>>>>,
+  pub event_subscriptions: Arc<Mutex<HashMap<usize, EventSubscription>>>,
+  pub event_queue: Arc<Mutex<VecDeque<ScriptEvent>>>,
   pub intervals: Arc<Intervals>,
   pub devices: Arc<Mutex<HashMap<DeviceId, DeviceInfo>>>,
   pub enigo: Arc<Mutex<WrappedEnigo>>,
@@ -60,14 +101,131 @@ impl AppState {
     self.mouse_hotkeys.lock().unwrap().clear();
     *self.hotplug.lock().unwrap() = None;
     *self.screen_edge.lock().unwrap() = None;
+    self.event_subscriptions.lock().unwrap().clear();
+    self.event_queue.lock().unwrap().clear();
     self.intervals.clear();
+  }
+
+  pub fn drain_events(&self) -> Vec<ScriptEvent> {
+    self.event_queue.lock().unwrap().drain(..).collect()
+  }
+
+  pub fn subscribe_hotkey(&self, binding: String) -> Result<usize, Box<StdError>> {
+    let id = next_event_id();
+    let queue = Arc::clone(&self.event_queue);
+    let cb: Callback<String> = Arc::new(move |fired| {
+      queue.lock().unwrap().push_back(ScriptEvent::Hotkey {
+        id,
+        binding: fired,
+      });
+      Ok(())
+    });
+    let hk = self.register_hotkey(binding, cb)?;
+    self
+      .event_subscriptions
+      .lock()
+      .unwrap()
+      .insert(id, EventSubscription::Hotkey(hk));
+    Ok(id)
+  }
+
+  pub fn subscribe_mouse(
+    &self,
+    binding: String,
+    sink: &MouseSink,
+  ) -> Result<usize, Box<StdError>> {
+    let id = next_event_id();
+    let queue = Arc::clone(&self.event_queue);
+    let cb: Callback<String> = Arc::new(move |fired| {
+      queue.lock().unwrap().push_back(ScriptEvent::Mouse {
+        id,
+        binding: fired,
+      });
+      Ok(())
+    });
+    self
+      .mouse_hotkeys
+      .lock()
+      .unwrap()
+      .register(binding.clone(), cb, sink)?;
+    self
+      .event_subscriptions
+      .lock()
+      .unwrap()
+      .insert(id, EventSubscription::Mouse(binding));
+    Ok(id)
+  }
+
+  pub fn subscribe_hotplug(&self) -> usize {
+    let id = next_event_id();
+    let queue = Arc::clone(&self.event_queue);
+    let cb: Callback<(&'static str, u16, u16)> =
+      Arc::new(move |(status, vendor_id, product_id)| {
+        queue.lock().unwrap().push_back(ScriptEvent::Hotplug {
+          id,
+          status,
+          vendor_id,
+          product_id,
+        });
+        Ok(())
+      });
+    *self.hotplug.lock().unwrap() = Some(Arc::clone(&cb));
+    self
+      .event_subscriptions
+      .lock()
+      .unwrap()
+      .insert(id, EventSubscription::Hotplug(cb));
+    id
+  }
+
+  pub fn subscribe_screen_edge(&self) -> usize {
+    let id = next_event_id();
+    let queue = Arc::clone(&self.event_queue);
+    let cb: Callback<&'static str> = Arc::new(move |edge| {
+      queue
+        .lock()
+        .unwrap()
+        .push_back(ScriptEvent::ScreenEdge { id, edge });
+      Ok(())
+    });
+    *self.screen_edge.lock().unwrap() = Some(Arc::clone(&cb));
+    self
+      .event_subscriptions
+      .lock()
+      .unwrap()
+      .insert(id, EventSubscription::ScreenEdge(cb));
+    id
+  }
+
+  pub fn cancel_event(&self, id: usize) {
+    let Some(subscription) = self.event_subscriptions.lock().unwrap().remove(&id) else {
+      return;
+    };
+    match subscription {
+      EventSubscription::Hotkey(hk) => self.unregister_hotkey(hk),
+      EventSubscription::Mouse(binding) => {
+        self.mouse_hotkeys.lock().unwrap().unregister(&binding);
+      },
+      EventSubscription::Hotplug(cb) => {
+        let mut slot = self.hotplug.lock().unwrap();
+        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cb)) {
+          *slot = None;
+        }
+      },
+      EventSubscription::ScreenEdge(cb) => {
+        let mut slot = self.screen_edge.lock().unwrap();
+        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cb)) {
+          *slot = None;
+        }
+      },
+    }
   }
 
   pub fn register_hotkey(
     &self,
     binding: String,
     callback: Callback<String>,
-  ) -> Result<(), Box<StdError>> {
+  ) -> Result<HotKey, Box<StdError>> {
     let hotkey = binding.parse::<HotKey>()?;
     self.hk_manager.lock().unwrap().0.register(hotkey)?;
     self
@@ -75,7 +233,13 @@ impl AppState {
       .lock()
       .unwrap()
       .insert(hotkey, (binding, callback));
-    Ok(())
+    Ok(hotkey)
+  }
+
+  pub fn unregister_hotkey(&self, hotkey: HotKey) {
+    if self.hotkeys.lock().unwrap().remove(&hotkey).is_some() {
+      let _ = self.hk_manager.lock().unwrap().0.unregister(hotkey);
+    }
   }
 }
 
@@ -90,6 +254,42 @@ struct Interval {
 pub struct Intervals(Mutex<HashMap<usize, Interval>>);
 
 impl Intervals {
+  pub fn register_event(
+    &self,
+    min_ms: u64,
+    max_ms: u64,
+    queue: Arc<Mutex<VecDeque<ScriptEvent>>>,
+  ) -> Result<usize, &'static str> {
+    if min_ms > max_ms {
+      return Err("lo_interval must be <= hi_interval");
+    }
+    let now = Instant::now();
+    if now.checked_add(Duration::from_millis(max_ms)).is_none() {
+      return Err("interval exceeds the supported duration");
+    }
+    let id = Self::next_id();
+    let deadline = now + Duration::from_millis(rand::random_range(min_ms..=max_ms));
+    let callback: Callback<()> = Arc::new(move |()| {
+      queue.lock().unwrap().push_back(ScriptEvent::Timer { id });
+      Ok(())
+    });
+    self.0.lock().unwrap().insert(
+      id,
+      Interval {
+        callback,
+        min_ms,
+        max_ms,
+        deadline,
+      },
+    );
+    Ok(id)
+  }
+
+  fn next_id() -> usize {
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+  }
+
   pub fn register(
     &self,
     min_ms: u64,
@@ -103,8 +303,7 @@ impl Intervals {
     if now.checked_add(Duration::from_millis(max_ms)).is_none() {
       return Err("interval exceeds the supported duration");
     }
-    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = Self::next_id();
     let deadline = now + Duration::from_millis(rand::random_range(min_ms..=max_ms));
     self.0.lock().unwrap().insert(
       id,
@@ -171,29 +370,4 @@ impl Intervals {
 }
 
 #[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn interval_callback_can_remove_itself() {
-    let intervals = Arc::new(Intervals::default());
-    let timer_id = Arc::new(AtomicUsize::new(0));
-    let callback = {
-      let intervals = Arc::downgrade(&intervals);
-      let timer_id = Arc::clone(&timer_id);
-      Arc::new(move |()| {
-        intervals
-          .upgrade()
-          .unwrap()
-          .remove(timer_id.load(Ordering::Relaxed));
-        Ok(())
-      })
-    };
-    timer_id.store(
-      intervals.register(0, 0, callback).unwrap(),
-      Ordering::Relaxed,
-    );
-    assert!(intervals.poll(|err| panic!("{err}")).is_none());
-    assert_eq!(intervals.len(), 0);
-  }
-}
+mod tests;

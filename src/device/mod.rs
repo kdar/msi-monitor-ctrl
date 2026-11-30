@@ -37,6 +37,20 @@ pub struct UsbDeviceSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+  pub model_id: Option<u32>,
+  pub model_name: Option<String>,
+  pub fw_version: Option<String>,
+  pub uart_version: Option<u32>,
+  pub panel_name: Option<String>,
+  pub current_input: Option<u32>,
+  pub current_input_label: Option<String>,
+  pub current_kvm: Option<u32>,
+  pub current_kvm_label: Option<String>,
+  pub supports_kvm: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorProbe {
   pub vendor_id: u16,
   pub product_id: u16,
@@ -191,6 +205,37 @@ impl MSIDevice {
     let packet = make_packet(&[INDEX, 0x35, 0x38, 0x30, 0x30, 0x31, 0x3f, 0x30, 0x0d]);
     let buf = self.get_uart_raw(packet)?;
     parse_panel_name_response(&buf)
+  }
+
+  pub(crate) fn info(&mut self) -> DeviceInfo {
+    let model_id = self.get_model_id().ok();
+    let caps = model_id.map(models::capabilities_for_model);
+    let model_name = caps.as_ref().map(|c| c.name.clone());
+    let supports_kvm = caps.as_ref().is_none_or(|c| c.supports_kvm);
+    let fw_version = self.get_fw_version().ok().filter(|s| !s.is_empty());
+    let uart_version = self.get_uart_version().ok().filter(|&v| v > 0);
+    let panel_name = self.get_panel_name().ok().filter(|s| !s.is_empty());
+    let current_input = self.get_input().ok();
+    let current_input_label =
+      current_input.map(|v| models::input_label(caps.as_ref(), v));
+    let current_kvm = if supports_kvm {
+      self.get_kvm().ok()
+    } else {
+      None
+    };
+    let current_kvm_label = current_kvm.map(|v| models::kvm_label(caps.as_ref(), v));
+    DeviceInfo {
+      model_id,
+      model_name,
+      fw_version,
+      uart_version,
+      panel_name,
+      current_input,
+      current_input_label,
+      current_kvm,
+      current_kvm_label,
+      supports_kvm,
+    }
   }
 
   pub(crate) fn get_kvm(&mut self) -> Result<u32, Box<StdError>> {
@@ -547,6 +592,21 @@ pub fn discover_monitors() -> Vec<MonitorProbe> {
     .filter(|d| d.is_known_msi)
     .map(|d| probe_monitor(d.vendor_id, d.product_id, d.manufacturer, d.product_name))
     .collect()
+}
+
+pub fn open_first_monitor() -> Result<MSIDevice, Box<StdError>> {
+  let usb = list_usb_devices()?;
+  let mon = usb
+    .into_iter()
+    .find(|d| d.is_known_msi)
+    .ok_or("No supported MSI USB monitor detected")?;
+  MSIDevice::open(mon.vendor_id, mon.product_id)
+}
+
+pub fn any_monitor_connected() -> bool {
+  list_usb_devices()
+    .map(|devices| devices.into_iter().any(|d| d.is_known_msi))
+    .unwrap_or(false)
 }
 
 fn get_device(
