@@ -10,9 +10,9 @@ fn no_args_launches_gui_mode() {
 
 #[test]
 fn cmd_arg_launches_cli_mode() {
-  let args = Args::try_parse_from(["msi-monitor-ctrl", "--cmd", "kdar.lua"]).unwrap();
+  let args = Args::try_parse_from(["msi-monitor-ctrl", "--cmd", "script.lua"]).unwrap();
   assert!(args.is_cli_mode());
-  assert_eq!(args.cmd.as_deref(), Some("kdar.lua"));
+  assert_eq!(args.cmd.as_deref(), Some("script.lua"));
 }
 
 #[test]

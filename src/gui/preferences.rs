@@ -49,12 +49,15 @@ pub fn preferences_path() -> PathBuf {
 }
 
 fn detect_default_script() -> Option<PathBuf> {
-  let config_script = config_dir().join("config.lua");
-  if config_script.is_file() {
-    return Some(config_script);
+  let config_dir = config_dir();
+  for candidate in ["config.lua", "config.js"] {
+    let path = config_dir.join(candidate);
+    if path.is_file() {
+      return Some(path);
+    }
   }
   if let Ok(cwd) = std::env::current_dir() {
-    for candidate in ["config.lua", "kdar.lua"] {
+    for candidate in ["config.lua", "config.js"] {
       let path = cwd.join(candidate);
       if path.is_file() {
         return Some(path);
