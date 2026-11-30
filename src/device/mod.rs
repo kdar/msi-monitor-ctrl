@@ -1,17 +1,13 @@
 pub mod commands;
 pub mod models;
 
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
+use hidapi::HidApi;
+use hidapi::HidDevice;
 use nusb::MaybeFuture;
-use rusb::Device;
-use rusb::DeviceDescriptor;
-use rusb::DeviceHandle;
-use rusb::Direction;
-use rusb::GlobalContext;
-use rusb::TransferType;
-use rusb::UsbContext;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -73,97 +69,76 @@ pub struct MonitorProbe {
 // usb.idVendor == 0x1462 && usb.idProduct == 0x3fa4
 
 pub(crate) struct MSIDevice {
-  device_handle: DeviceHandle<GlobalContext>,
-  in_endpoint: Endpoint,
-  out_endpoint: Endpoint,
+  device: Mutex<HidDevice>,
 }
 
 impl MSIDevice {
   pub(crate) fn open(vendor_id: u16, product_id: u16) -> Result<Self, Box<StdError>> {
-    let Some(mut device) = get_device(vendor_id, product_id)? else {
-      return Err("unable to find device".into());
-    };
-    let mut device_handle = device.open()?;
-    if let Err(e) = device_handle.set_auto_detach_kernel_driver(true) {
-      if e != rusb::Error::NotSupported {
-        return Err(e.into());
+    let mut last_err = None;
+    for attempt in 0..3 {
+      match HidApi::new().and_then(|api| api.open(vendor_id, product_id)) {
+        Ok(device) => {
+          return Ok(Self {
+            device: Mutex::new(device),
+          });
+        },
+        Err(err) => {
+          last_err = Some(err);
+          if attempt < 2 {
+            thread::sleep(Duration::from_millis(200));
+          }
+        },
       }
     }
-    let device_desc = device.device_descriptor()?;
-
-    let Some(out_endpoint) = find_endpoint(
-      &mut device,
-      &device_desc,
-      Direction::Out,
-      TransferType::Interrupt,
-    ) else {
-      return Err("could not find interrupt-out endpoint".into());
-    };
-
-    let Some(in_endpoint) = find_endpoint(
-      &mut device,
-      &device_desc,
-      Direction::In,
-      TransferType::Interrupt,
-    ) else {
-      return Err("could not find interrupt-in endpoint".into());
-    };
-
-    configure_endpoint(&mut device_handle, &out_endpoint).map_err(|err| {
-      format!("could not configure interrupt-out endpoint {out_endpoint:?}: {err}")
-    })?;
-    if !in_endpoint.shares_interface_setting(&out_endpoint) {
-      configure_endpoint(&mut device_handle, &in_endpoint).map_err(|err| {
-        format!("could not configure interrupt-in endpoint {in_endpoint:?}: {err}")
-      })?;
-    }
-
-    Ok(Self {
-      device_handle,
-      in_endpoint,
-      out_endpoint,
+    Err(match last_err {
+      Some(err) => format!("unable to open HID device 0x{vendor_id:04x}:0x{product_id:04x}: {err}").into(),
+      None => "unable to find device".into(),
     })
   }
 
   pub(crate) fn is_connected(vendor_id: u16, product_id: u16) -> Result<bool, Box<StdError>> {
-    for _ in 0..3 {
-      for device in rusb::devices()?.iter() {
-        let device_desc = device.device_descriptor()?;
-
-        if device_desc.vendor_id() == vendor_id && device_desc.product_id() == product_id {
-          return Ok(true);
-        }
+    for attempt in 0..3 {
+      let found = nusb::list_devices()
+        .wait()?
+        .any(|d| d.vendor_id() == vendor_id && d.product_id() == product_id);
+      if found {
+        return Ok(true);
       }
-      thread::sleep(Duration::from_millis(200));
+      if attempt < 2 {
+        thread::sleep(Duration::from_millis(200));
+      }
     }
 
     Ok(false)
   }
 
-  fn get_uart_raw(&mut self, packet: [u8; 64]) -> Result<[u8; 64], Box<StdError>> {
+  fn write_report(&self, packet: &[u8; 64]) -> Result<(), Box<StdError>> {
+    self.device.lock().unwrap().write(packet)?;
+    Ok(())
+  }
+
+  fn drain_reads(&self, count: usize) {
+    let dev = self.device.lock().unwrap();
     let mut buf = [0x00; 64];
-
-    // Clear out anything so we can read properly.
-    for _ in 0..10 {
-      self
-        .device_handle
-        .read_interrupt(self.in_endpoint.address, &mut buf, Duration::from_millis(1))
-        .ok();
+    for _ in 0..count {
+      match dev.read_timeout(&mut buf, 1) {
+        Ok(0) | Err(_) => break,
+        Ok(_) => {},
+      }
     }
+  }
 
-    let timeout = Duration::from_secs(1);
+  fn get_uart_raw(&mut self, packet: [u8; 64]) -> Result<[u8; 64], Box<StdError>> {
+    // Clear out any stale unread reports before issuing a new command.
+    self.drain_reads(10);
 
-    self
-      .device_handle
-      .write_interrupt(self.out_endpoint.address, &packet, timeout)?;
+    self.write_report(&packet)?;
 
-    self
-      .device_handle
-      .read_interrupt(self.in_endpoint.address, &mut buf, timeout)
-      .map_err(|err| match err {
-        rusb::Error::Timeout => Box::<StdError>::from("not supported by this monitor (no response)"),
-        other => Box::<StdError>::from(other),
-      })?;
+    let mut buf = [0x00; 64];
+    let n = self.device.lock().unwrap().read_timeout(&mut buf, 1000)?;
+    if n == 0 {
+      return Err("not supported by this monitor (no response)".into());
+    }
 
     if buf[1] != 0x35 {
       return Err(format!("failed to read: {:x?}", buf).into());
@@ -265,18 +240,8 @@ impl MSIDevice {
     value: u32,
   ) -> Result<(), Box<StdError>> {
     let packet = commands::build_set_packet(spec, value)?;
-    let timeout = Duration::from_secs(1);
-    self
-      .device_handle
-      .write_interrupt(self.out_endpoint.address, &packet, timeout)?;
-
-    let mut buf = [0x00; 64];
-    for _ in 0..5 {
-      self
-        .device_handle
-        .read_interrupt(self.in_endpoint.address, &mut buf, Duration::from_millis(1))
-        .ok();
-    }
+    self.write_report(&packet)?;
+    self.drain_reads(5);
     Ok(())
   }
 
@@ -335,7 +300,6 @@ impl MSIDevice {
     if position > 9 {
       return Err(format!("position must be 0–9, got {position}").into());
     }
-    let timeout = Duration::from_secs(1);
 
     let buf = make_packet(&[
       INDEX,
@@ -351,22 +315,10 @@ impl MSIDevice {
       0x30 + position,
       0x0d,
     ]);
-    self
-      .device_handle
-      .write_interrupt(self.out_endpoint.address, &buf, timeout)?;
+    self.write_report(&buf)?;
 
-    // There is a response but we don't care about it. This is more here
-    // for the delay so you can set input and kvm one after another. Without
-    // this delay, setting the kvm or input right after another could fail.
-    // Another option is to retry on failure.
-    let mut buf = [0x00; 64];
-    for _ in 0..5 {
-      self
-        .device_handle
-        .read_interrupt(self.in_endpoint.address, &mut buf, Duration::from_millis(1))
-        .ok();
-    }
-
+    // Drain any ack report and provide brief spacing before a follow-up KVM write.
+    self.drain_reads(5);
     Ok(())
   }
 
@@ -374,7 +326,6 @@ impl MSIDevice {
     if position > 9 {
       return Err(format!("position must be 0–9, got {position}").into());
     }
-    let timeout = Duration::from_secs(1);
 
     let buf = make_packet(&[
       INDEX,
@@ -390,38 +341,10 @@ impl MSIDevice {
       0x30 + position,
       0x0d,
     ]);
-    self
-      .device_handle
-      .write_interrupt(self.out_endpoint.address, &buf, timeout)?;
+    self.write_report(&buf)?;
 
-    // There is a response but we don't care about it. This is more here
-    // for the delay so you can set input and kvm one after another. Without
-    // this delay, setting the kvm or input right after another could fail.
-    // Another option is to retry on failure.
-    let mut buf = [0x00; 64];
-    for _ in 0..5 {
-      self
-        .device_handle
-        .read_interrupt(self.in_endpoint.address, &mut buf, Duration::from_millis(1))
-        .ok();
-    }
-
+    self.drain_reads(5);
     Ok(())
-  }
-}
-
-#[derive(Debug)]
-struct Endpoint {
-  config: u8,
-  iface: u8,
-  setting: u8,
-  address: u8,
-  // interval: u8,
-}
-
-impl Endpoint {
-  fn shares_interface_setting(&self, other: &Self) -> bool {
-    self.config == other.config && self.iface == other.iface && self.setting == other.setting
   }
 }
 
@@ -607,76 +530,6 @@ pub fn any_monitor_connected() -> bool {
   list_usb_devices()
     .map(|devices| devices.into_iter().any(|d| d.is_known_msi))
     .unwrap_or(false)
-}
-
-fn get_device(
-  vendor_id: u16,
-  product_id: u16,
-) -> Result<Option<Device<GlobalContext>>, Box<StdError>> {
-  for _ in 0..3 {
-    for device in rusb::devices()?.iter() {
-      let device_desc = device.device_descriptor()?;
-
-      if device_desc.vendor_id() == vendor_id && device_desc.product_id() == product_id {
-        return Ok(Some(device));
-      }
-    }
-    thread::sleep(Duration::from_millis(200));
-  }
-
-  Ok(None)
-}
-
-fn configure_endpoint<T: UsbContext>(
-  handle: &mut DeviceHandle<T>,
-  endpoint: &Endpoint,
-) -> rusb::Result<()> {
-  if handle.active_configuration()? != endpoint.config {
-    handle.set_active_configuration(endpoint.config)?;
-  }
-  #[cfg(target_os = "macos")]
-  {
-    if handle.kernel_driver_active(endpoint.iface).unwrap_or(true) {
-      handle.detach_kernel_driver(endpoint.iface)?;
-    }
-  }
-  handle.claim_interface(endpoint.iface)?;
-  handle.set_alternate_setting(endpoint.iface, endpoint.setting)?;
-  Ok(())
-}
-
-fn find_endpoint<T: UsbContext>(
-  device: &mut Device<T>,
-  device_desc: &DeviceDescriptor,
-  direction: Direction,
-  transfer_type: TransferType,
-) -> Option<Endpoint> {
-  for n in 0..device_desc.num_configurations() {
-    let config_desc = match device.config_descriptor(n) {
-      Ok(c) => c,
-      Err(_) => continue,
-    };
-
-    for interface in config_desc.interfaces() {
-      for interface_desc in interface.descriptors() {
-        for endpoint_desc in interface_desc.endpoint_descriptors() {
-          if endpoint_desc.direction() == direction
-            && endpoint_desc.transfer_type() == transfer_type
-          {
-            return Some(Endpoint {
-              config: config_desc.number(),
-              iface: interface_desc.interface_number(),
-              setting: interface_desc.setting_number(),
-              address: endpoint_desc.address(),
-              // interval: endpoint_desc.interval(),
-            });
-          }
-        }
-      }
-    }
-  }
-
-  None
 }
 
 #[cfg(test)]
