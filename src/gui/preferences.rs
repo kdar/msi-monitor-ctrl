@@ -10,6 +10,7 @@ use serde::Serialize;
 #[serde(default)]
 pub struct Preferences {
   pub script_path: Option<PathBuf>,
+  pub last_script_dir: Option<PathBuf>,
   pub auto_reload: bool,
   pub close_to_tray: bool,
   pub start_minimized: bool,
@@ -25,6 +26,7 @@ impl Default for Preferences {
   fn default() -> Self {
     Self {
       script_path: detect_default_script(),
+      last_script_dir: None,
       auto_reload: true,
       close_to_tray: true,
       start_minimized: false,

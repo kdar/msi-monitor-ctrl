@@ -8,6 +8,7 @@ fn preferences_round_trip() {
 
   let mut prefs = Preferences {
     script_path: Some(PathBuf::from("C:/scripts/monitor.lua")),
+    last_script_dir: Some(PathBuf::from("C:/scripts")),
     auto_reload: false,
     close_to_tray: true,
     start_minimized: true,

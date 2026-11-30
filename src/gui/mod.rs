@@ -467,53 +467,45 @@ impl MonitorApp {
   }
 
   fn browse_script(&mut self, cx: &mut Context<Self>) {
-    #[cfg(not(target_os = "macos"))]
-    {
-      cx.spawn(async move |this, cx| {
-        let picked = cx
-          .background_executor()
-          .spawn(async {
-            rfd::FileDialog::new()
-              .add_filter("Lua and JavaScript scripts", &["lua", "js", "mjs"])
-              .pick_file()
-          })
-          .await;
-        if let Some(path) = picked {
-          let _ = this.update(cx, |app, cx| {
-            app.prefs.script_path = Some(path.clone());
-            let _ = app.prefs.save();
-            app.runtime.load_script(Some(path.clone()));
-            app.status_banner = Some(format!("Loaded {}", path.display()));
-            cx.notify();
-          });
-        }
+    let initial_dir = self
+      .prefs
+      .last_script_dir
+      .as_ref()
+      .filter(|dir| dir.is_dir())
+      .cloned()
+      .or_else(|| {
+        self
+          .prefs
+          .script_path
+          .as_ref()
+          .and_then(|p| p.parent())
+          .filter(|dir| dir.is_dir())
+          .map(PathBuf::from)
       })
-      .detach();
-    }
+      .or_else(|| std::env::current_dir().ok());
 
-    #[cfg(target_os = "macos")]
-    {
-      let receiver = cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
-        multiple: false,
-        prompt: Some("Choose a Lua or JavaScript script".into()),
-      });
-      cx.spawn(async move |this, cx| {
-        if let Ok(Ok(Some(mut paths))) = receiver.await
-          && let Some(path) = paths.pop()
-        {
-          let _ = this.update(cx, |app, cx| {
-            app.prefs.script_path = Some(path.clone());
-            let _ = app.prefs.save();
-            app.runtime.load_script(Some(path.clone()));
-            app.status_banner = Some(format!("Loaded {}", path.display()));
-            cx.notify();
-          });
-        }
-      })
-      .detach();
-    }
+    cx.spawn(async move |this, cx| {
+      let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("Choose a Lua or JavaScript script")
+        .add_filter("Lua and JavaScript scripts", &["lua", "js", "mjs"]);
+      if let Some(dir) = initial_dir {
+        dialog = dialog.set_directory(dir);
+      }
+      if let Some(handle) = dialog.pick_file().await {
+        let path = handle.path().to_path_buf();
+        let _ = this.update(cx, |app, cx| {
+          if let Some(parent) = path.parent() {
+            app.prefs.last_script_dir = Some(parent.to_path_buf());
+          }
+          app.prefs.script_path = Some(path.clone());
+          let _ = app.prefs.save();
+          app.runtime.load_script(Some(path.clone()));
+          app.status_banner = Some(format!("Loaded {}", path.display()));
+          cx.notify();
+        });
+      }
+    })
+    .detach();
   }
 
   fn export_definitions(&mut self) {
