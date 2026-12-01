@@ -19,6 +19,8 @@ use gpui_kit::component::Sizable;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::menu::DropdownMenu;
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::select::SearchableVec;
@@ -48,6 +50,7 @@ use crate::runtime::RuntimeHandle;
 use crate::runtime::RuntimeSnapshot;
 use crate::runtime::ScriptStatus;
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/msi-monitor-ctrl.png");
 const DEFINITIONS_LUA: &str = include_str!("../../definitions.lua");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +109,7 @@ struct MonitorApp {
   status_banner: Option<String>,
   async_results: Arc<Mutex<AsyncResults>>,
   tray: Option<TrayController>,
+  app_icon: Arc<Image>,
   theme_select: Entity<SelectState<SearchableVec<SharedString>>>,
   glass_opacity: Entity<SliderState>,
   focus_handle: FocusHandle,
@@ -200,6 +204,7 @@ impl MonitorApp {
       status_banner: None,
       async_results,
       tray,
+      app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec())),
       theme_select,
       glass_opacity,
       focus_handle: cx.focus_handle(),
@@ -248,9 +253,7 @@ impl MonitorApp {
             }
           }
           if quitting {
-            app.tray = None;
-            app.runtime.shutdown();
-            cx.defer(|cx| cx.quit());
+            app.quit_app(cx);
             return false;
           }
 
@@ -455,20 +458,54 @@ impl MonitorApp {
 
   fn open_path_externally(&mut self, path: &std::path::Path, label: &str) {
     #[cfg(target_os = "windows")]
-    let res = {
-      use std::os::windows::process::CommandExt;
-      const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-      Command::new("cmd")
-        .args(["/C", "start", "", &path.to_string_lossy()])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
+    let res: Result<(), String> = {
+      use std::os::windows::ffi::OsStrExt;
+
+      use windows::Win32::UI::Shell::ShellExecuteW;
+      use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+      use windows::core::PCWSTR;
+      use windows::core::w;
+
+      let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+      let code = unsafe {
+        ShellExecuteW(
+          None,
+          w!("open"),
+          PCWSTR(wide.as_ptr()),
+          None,
+          None,
+          SW_SHOWNORMAL,
+        )
+        .0 as isize
+      };
+      if code > 32 {
+        Ok(())
+      } else if code == 31 && path.is_file() {
+        // SE_ERR_NOASSOC: no default app registered for this extension; fall back to Notepad.
+        Command::new("notepad.exe")
+          .arg(path)
+          .spawn()
+          .map(|_| ())
+          .map_err(|err| err.to_string())
+      } else {
+        Err(format!("ShellExecuteW failed with code {code}"))
+      }
     };
     #[cfg(target_os = "macos")]
-    let res = Command::new("open").arg(path).spawn();
+    let res = Command::new("open")
+      .arg(path)
+      .spawn()
+      .map(|_| ())
+      .map_err(|err| err.to_string());
     #[cfg(all(unix, not(target_os = "macos")))]
-    let res = Command::new("xdg-open").arg(path).spawn();
+    let res = Command::new("xdg-open")
+      .arg(path)
+      .spawn()
+      .map(|_| ())
+      .map_err(|err| err.to_string());
 
     if let Err(err) = res {
+      tracing::warn!("Could not open {label} ({}): {err}", path.display());
       self.status_banner = Some(format!("Could not open {label}: {err}"));
     }
   }
@@ -487,6 +524,170 @@ impl MonitorApp {
       return;
     };
     self.open_path_externally(&path, "log file");
+  }
+
+  fn open_config_folder(&mut self) {
+    let dir = preferences::config_dir();
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+      self.status_banner = Some(format!("Could not open config folder: {err}"));
+      return;
+    }
+    self.open_path_externally(&dir, "config folder");
+  }
+
+  fn quit_app(&mut self, cx: &mut Context<Self>) {
+    self.tray = None;
+    self.runtime.shutdown();
+    cx.defer(|cx| cx.quit());
+  }
+
+  fn render_title_bar_left(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    let entity = cx.entity().downgrade();
+    let is_paused = self.snapshot.status == ScriptStatus::Paused;
+    let has_script = self.prefs.script_path.is_some();
+    let probing = self.probing;
+    let can_hide_to_tray =
+      cfg!(any(target_os = "windows", target_os = "macos")) && self.tray.is_some();
+
+    let menu_button = Button::new("titlebar-menu")
+      .ghost()
+      .xsmall()
+      .icon(IconName::Menu)
+      .accessibility_label("Application menu")
+      .tooltip("Menu")
+      .dropdown_menu(move |menu, _, _| {
+        let reload_entity = entity.clone();
+        let pause_entity = entity.clone();
+        let edit_entity = entity.clone();
+        let probe_entity = entity.clone();
+        let log_entity = entity.clone();
+        let config_entity = entity.clone();
+        let quit_entity = entity.clone();
+
+        menu
+          .item(
+            PopupMenuItem::new("Reload Script")
+              .icon(IconName::RefreshCw)
+              .on_click(move |_, _, cx| {
+                let _ = reload_entity.update(cx, |app, cx| {
+                  app.runtime.reload();
+                  app.status_banner = Some("Reload requested".into());
+                  cx.notify();
+                });
+              }),
+          )
+          .item(
+            PopupMenuItem::new(if is_paused {
+              "Resume Script"
+            } else {
+              "Pause Script"
+            })
+            .icon(if is_paused {
+              IconName::Play
+            } else {
+              IconName::Pause
+            })
+            .on_click(move |_, _, cx| {
+              let _ = pause_entity.update(cx, |app, cx| {
+                let pause = app.snapshot.status != ScriptStatus::Paused;
+                app.runtime.set_paused(pause);
+                cx.notify();
+              });
+            }),
+          )
+          .item(
+            PopupMenuItem::new("Open Script in Editor")
+              .icon(IconName::FileText)
+              .disabled(!has_script)
+              .on_click(move |_, _, cx| {
+                let _ = edit_entity.update(cx, |app, cx| {
+                  app.open_script_in_editor();
+                  cx.notify();
+                });
+              }),
+          )
+          .separator()
+          .item(
+            PopupMenuItem::new("Refresh Monitors")
+              .icon(IconName::RotateCw)
+              .disabled(probing)
+              .on_click(move |_, _, cx| {
+                let _ = probe_entity.update(cx, |app, cx| {
+                  app.trigger_probe();
+                  cx.notify();
+                });
+              }),
+          )
+          .separator()
+          .item(
+            PopupMenuItem::new("Open Log File")
+              .icon(IconName::SquareTerminal)
+              .on_click(move |_, _, cx| {
+                let _ = log_entity.update(cx, |app, cx| {
+                  app.open_log_file();
+                  cx.notify();
+                });
+              }),
+          )
+          .item(
+            PopupMenuItem::new("Open Config Folder")
+              .icon(IconName::FolderOpen)
+              .on_click(move |_, _, cx| {
+                let _ = config_entity.update(cx, |app, cx| {
+                  app.open_config_folder();
+                  cx.notify();
+                });
+              }),
+          )
+          .separator()
+          .when(can_hide_to_tray, |menu| {
+            menu.item(
+              PopupMenuItem::new("Hide to Tray")
+                .icon(IconName::Minimize)
+                .on_click(|_, _, cx| {
+                  cx.defer(|cx| {
+                    #[cfg(target_os = "windows")]
+                    {
+                      let _ = cx;
+                      hide_main_window_win32();
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                      cx.hide();
+                    }
+                  });
+                }),
+            )
+          })
+          .item(
+            PopupMenuItem::new("Quit")
+              .icon(IconName::WindowClose)
+              .on_click(move |_, _, cx| {
+                let _ = quit_entity.update(cx, |app, cx| {
+                  app.quit_app(cx);
+                });
+              }),
+          )
+      });
+
+    div()
+      .h_full()
+      .flex()
+      .items_center()
+      .gap_2()
+      .child(menu_button)
+      .child(
+        img(Arc::clone(&self.app_icon))
+          .size(px(16.0))
+          .object_fit(ObjectFit::Contain),
+      )
+      .child(
+        div()
+          .text_size(px(12.0))
+          .font_medium()
+          .text_color(Palette::Text.color(cx))
+          .child("MSI Monitor Ctrl"),
+      )
   }
 
   fn browse_script(&mut self, cx: &mut Context<Self>) {
@@ -2287,16 +2488,7 @@ impl Render for MonitorApp {
           .border_0()
           .bg(Palette::TitleBar.color(cx))
           .text_color(Palette::Text.color(cx))
-          .child(
-            div()
-              .h_full()
-              .flex()
-              .items_center()
-              .text_size(px(12.0))
-              .font_medium()
-              .text_color(Palette::Text.color(cx))
-              .child("MSI Monitor Ctrl"),
-          ),
+          .child(self.render_title_bar_left(cx)),
       )
       .child(self.render_header(cx))
       .children(banner)
