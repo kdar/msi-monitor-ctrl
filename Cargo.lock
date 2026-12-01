@@ -4756,6 +4756,7 @@ name = "msi-monitor-ctrl"
 version = "0.1.2"
 dependencies = [
  "auto-launch",
+ "chrono",
  "clap",
  "core-foundation 0.10.1",
  "core-graphics 0.25.0",

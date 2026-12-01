@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -10,7 +9,6 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use device_query::DeviceQuery;
 use display_info::DisplayInfo;
@@ -36,7 +34,6 @@ use crate::state::WrappedHotKeyManager;
 
 const SCREEN_EDGE_INTERVAL: Duration = Duration::from_millis(50);
 const AUTO_RELOAD_INTERVAL: Duration = Duration::from_millis(750);
-const MAX_LOGS: usize = 500;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -82,20 +79,6 @@ const MODIFIER_RELEASES: &[(device_query::Keycode, Key)] = &[
   #[cfg(all(unix, not(target_os = "macos")))]
   (device_query::Keycode::RMeta, Key::Meta),
 ];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LogKind {
-  Event,
-  Script,
-  Error,
-}
-
-#[derive(Clone, Debug)]
-pub struct LogEntry {
-  pub timestamp_secs: u64,
-  pub kind: LogKind,
-  pub message: String,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScriptStatus {
@@ -156,7 +139,6 @@ enum WorkerMsg {
 pub struct RuntimeHandle {
   tx: mpsc::Sender<WorkerMsg>,
   snapshot: Arc<Mutex<RuntimeSnapshot>>,
-  logs: Arc<Mutex<VecDeque<LogEntry>>>,
 }
 
 impl RuntimeHandle {
@@ -195,11 +177,9 @@ impl RuntimeHandle {
       })?;
 
     let snapshot = Arc::new(Mutex::new(RuntimeSnapshot::default()));
-    let logs = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOGS)));
 
     let worker_tx = tx.clone();
     let worker_snapshot = Arc::clone(&snapshot);
-    let worker_logs = Arc::clone(&logs);
 
     thread::Builder::new()
       .name("msi-script-runtime".into())
@@ -209,17 +189,12 @@ impl RuntimeHandle {
           worker_tx,
           hk_manager,
           worker_snapshot,
-          worker_logs,
           initial_script,
           auto_reload,
         );
       })?;
 
-    Ok(Self {
-      tx,
-      snapshot,
-      logs,
-    })
+    Ok(Self { tx, snapshot })
   }
 
   pub fn load_script(&self, path: Option<PathBuf>) {
@@ -249,45 +224,6 @@ impl RuntimeHandle {
   pub fn snapshot(&self) -> RuntimeSnapshot {
     self.snapshot.lock().unwrap().clone()
   }
-
-  pub fn logs(&self) -> Vec<LogEntry> {
-    self.logs.lock().unwrap().iter().cloned().collect()
-  }
-
-  pub fn clear_logs(&self) {
-    self.logs.lock().unwrap().clear();
-    let mut snap = self.snapshot.lock().unwrap();
-    snap.revision = snap.revision.wrapping_add(1);
-  }
-
-  pub fn push_log(&self, kind: LogKind, message: impl Into<String>) {
-    record_log(&self.logs, &self.snapshot, kind, message.into());
-  }
-}
-
-fn record_log(
-  logs: &Arc<Mutex<VecDeque<LogEntry>>>,
-  snapshot: &Arc<Mutex<RuntimeSnapshot>>,
-  kind: LogKind,
-  message: String,
-) {
-  let timestamp_secs = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .unwrap_or_default()
-    .as_secs();
-  {
-    let mut guard = logs.lock().unwrap();
-    guard.push_back(LogEntry {
-      timestamp_secs,
-      kind,
-      message,
-    });
-    while guard.len() > MAX_LOGS {
-      guard.pop_front();
-    }
-  }
-  let mut snap = snapshot.lock().unwrap();
-  snap.revision = snap.revision.wrapping_add(1);
 }
 
 fn sync_snapshot(
@@ -337,17 +273,14 @@ fn sync_snapshot(
   snap.revision = snap.revision.wrapping_add(1);
 }
 
-fn finish_script(
-  script: Script,
-  code: i32,
-  state: &AppState,
-  logs: &Arc<Mutex<VecDeque<LogEntry>>>,
-  snapshot: &Arc<Mutex<RuntimeSnapshot>>,
-) -> ScriptStatus {
+fn finish_script(script: Script, code: i32, state: &AppState) -> ScriptStatus {
   state.clear_registrations();
   drop(script);
-  let kind = if code == 0 { LogKind::Event } else { LogKind::Error };
-  record_log(logs, snapshot, kind, format!("Script exited with code {code}"));
+  if code == 0 {
+    tracing::info!("Script exited with code {code}");
+  } else {
+    tracing::error!("Script exited with code {code}");
+  }
   ScriptStatus::Exited(code)
 }
 
@@ -355,8 +288,6 @@ fn load_script(
   path: &Option<PathBuf>,
   state: &AppState,
   mouse_sink: &MouseSink,
-  logs: &Arc<Mutex<VecDeque<LogEntry>>>,
-  snapshot: &Arc<Mutex<RuntimeSnapshot>>,
   paused: bool,
 ) -> (Option<Script>, ScriptStatus, Option<SystemTime>) {
   state.clear_registrations();
@@ -367,44 +298,36 @@ fn load_script(
 
   if !path.is_file() {
     let msg = format!("Script file not found: {}", path.display());
-    record_log(logs, snapshot, LogKind::Error, msg.clone());
+    tracing::error!("{msg}");
     return (None, ScriptStatus::Error(msg), None);
   }
 
   let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-  let logs_clone = Arc::clone(logs);
-  let snap_clone = Arc::clone(snapshot);
   let script = match Script::load_desktop(
     path,
     state,
     mouse_sink,
     Arc::new(move |message, is_error| {
-      let kind = if is_error {
-        LogKind::Error
+      if is_error {
+        tracing::error!(target: "msi_monitor_ctrl::script", "{message}");
       } else {
-        LogKind::Script
-      };
-      record_log(&logs_clone, &snap_clone, kind, message);
+        tracing::info!(target: "msi_monitor_ctrl::script", "{message}");
+      }
     }),
   ) {
     Ok(script) => script,
     Err(error) => {
       state.clear_registrations();
       if let Some(message) = error.log_message {
-        record_log(logs, snapshot, LogKind::Error, message);
+        tracing::error!("{message}");
       }
       return (None, ScriptStatus::Error(error.message), mtime);
     },
   };
 
-  record_log(
-    logs,
-    snapshot,
-    LogKind::Event,
-    format!("Loaded script: {}", path.display()),
-  );
+  tracing::info!("Loaded script: {}", path.display());
   if let Some(code) = script.exit_code() {
-    let status = finish_script(script, code, state, logs, snapshot);
+    let status = finish_script(script, code, state);
     return (None, status, mtime);
   }
   let status = if paused {
@@ -700,7 +623,6 @@ struct WorkerLoopState {
 fn pump_worker_once(
   w: &mut WorkerLoopState,
   state: &AppState,
-  logs: &Arc<Mutex<VecDeque<LogEntry>>>,
   snapshot: &Arc<Mutex<RuntimeSnapshot>>,
   wait: Duration,
 ) -> bool {
@@ -718,16 +640,11 @@ fn pump_worker_once(
             ScriptStatus::Running
           };
         }
-        record_log(
-          logs,
-          snapshot,
-          LogKind::Event,
-          if w.paused {
-            "Script paused".into()
-          } else {
-            "Script resumed".into()
-          },
-        );
+        if w.paused {
+          tracing::info!("Script paused");
+        } else {
+          tracing::info!("Script resumed");
+        }
         sync_snapshot(snapshot, state, &w.script_path, w.status.clone(), None);
       },
       RuntimeCommand::SetAutoReload(enabled) => {
@@ -747,14 +664,9 @@ fn pump_worker_once(
             .map(|(k, (name, cb))| (k.to_string(), name.clone(), cb.clone()))
         };
         if let Some((hk_str, name, cb)) = matched {
-          record_log(logs, snapshot, LogKind::Event, format!("Hotkey: {name}"));
+          tracing::info!("Hotkey: {name}");
           if let Err(err) = cb(hk_str) {
-            record_log(
-              logs,
-              snapshot,
-              LogKind::Error,
-              format!("Hotkey callback error ({name}): {err}"),
-            );
+            tracing::error!("Hotkey callback error ({name}): {err}");
           }
         }
       }
@@ -763,19 +675,9 @@ fn pump_worker_once(
       if !w.paused {
         let binding = state.mouse_hotkeys.lock().unwrap().on_input(input);
         if let Some((name, cb)) = binding {
-          record_log(
-            logs,
-            snapshot,
-            LogKind::Event,
-            format!("Mouse hotkey: {name}"),
-          );
+          tracing::info!("Mouse hotkey: {name}");
           if let Err(err) = cb(name.clone()) {
-            record_log(
-              logs,
-              snapshot,
-              LogKind::Error,
-              format!("Mouse hotkey error ({name}): {err}"),
-            );
+            tracing::error!("Mouse hotkey error ({name}): {err}");
           }
         }
       }
@@ -813,7 +715,7 @@ fn pump_worker_once(
           }
         },
       };
-      record_log(logs, snapshot, LogKind::Event, summary.clone());
+      tracing::info!("{summary}");
 
       let cb = if w.paused {
         None
@@ -826,12 +728,7 @@ fn pump_worker_once(
           if let Some(cb) = cb
             && let Err(err) = cb(("connected", d.vendor_id(), d.product_id()))
           {
-            record_log(
-              logs,
-              snapshot,
-              LogKind::Error,
-              format!("Hotplug connected error: {err}"),
-            );
+            tracing::error!("Hotplug connected error: {err}");
           }
           state.devices.lock().unwrap().insert(d.id(), d);
         },
@@ -841,12 +738,7 @@ fn pump_worker_once(
             && let Some(cb) = cb
             && let Err(err) = cb(("disconnected", d.vendor_id(), d.product_id()))
           {
-            record_log(
-              logs,
-              snapshot,
-              LogKind::Error,
-              format!("Hotplug disconnected error: {err}"),
-            );
+            tracing::error!("Hotplug disconnected error: {err}");
           }
         },
       }
@@ -892,14 +784,9 @@ fn pump_worker_once(
         if let Some(e) = edge
           && let Some(cb) = callback
         {
-          record_log(logs, snapshot, LogKind::Event, format!("Screen edge: {e}"));
+          tracing::info!("Screen edge: {e}");
           if let Err(err) = cb(e) {
-            record_log(
-              logs,
-              snapshot,
-              LogKind::Error,
-              format!("Screen edge error: {err}"),
-            );
+            tracing::error!("Screen edge error: {err}");
           }
         }
         w.last_screen_edge = edge;
@@ -907,12 +794,7 @@ fn pump_worker_once(
     }
 
     state.intervals.poll(|err| {
-      record_log(
-        logs,
-        snapshot,
-        LogKind::Error,
-        format!("Interval callback error: {err}"),
-      );
+      tracing::error!("Interval callback error: {err}");
     });
   }
 
@@ -923,12 +805,7 @@ fn pump_worker_once(
     w.last_reload_check = Instant::now();
     let current_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
     if current_mtime.is_some() && current_mtime != w.last_mtime {
-      record_log(
-        logs,
-        snapshot,
-        LogKind::Event,
-        "Detected script change — auto-reloading".into(),
-      );
+      tracing::info!("Detected script change — auto-reloading");
       w.pending_cmd = Some(RuntimeCommand::Reload);
       return false;
     }
@@ -943,7 +820,6 @@ fn run_worker(
   tx: mpsc::Sender<WorkerMsg>,
   hk_manager: Option<Arc<Mutex<WrappedHotKeyManager>>>,
   snapshot: Arc<Mutex<RuntimeSnapshot>>,
-  logs: Arc<Mutex<VecDeque<LogEntry>>>,
   script_path: Option<PathBuf>,
   auto_reload: bool,
 ) {
@@ -952,12 +828,7 @@ fn run_worker(
     None => match GlobalHotKeyManager::new() {
       Ok(m) => Arc::new(Mutex::new(WrappedHotKeyManager(m))),
       Err(err) => {
-        record_log(
-          &logs,
-          &snapshot,
-          LogKind::Error,
-          format!("Failed to initialize GlobalHotKeyManager: {err}"),
-        );
+        tracing::error!("Failed to initialize GlobalHotKeyManager: {err}");
         return;
       },
     },
@@ -971,12 +842,7 @@ fn run_worker(
   let enigo = match Enigo::new(&Settings::default()) {
     Ok(e) => e,
     Err(err) => {
-      record_log(
-        &logs,
-        &snapshot,
-        LogKind::Error,
-        format!("Failed to initialize Enigo: {err}"),
-      );
+      tracing::error!("Failed to initialize Enigo: {err}");
       return;
     },
   };
@@ -1017,26 +883,14 @@ fn run_worker(
   let unload_script = |script: &mut Option<Script>| {
     if let Some(active) = script.take() {
       if let Err(err) = active.shutdown() {
-        record_log(
-          &logs,
-          &snapshot,
-          LogKind::Error,
-          format!("Plugin shutdown error: {err}"),
-        );
+        tracing::error!("Plugin shutdown error: {err}");
       }
       drop(active);
     }
   };
 
   let run_load = |w: &mut WorkerLoopState| -> Option<Script> {
-    let (loaded, new_status, mtime) = load_script(
-      &w.script_path,
-      &state,
-      &mouse_sink,
-      &logs,
-      &snapshot,
-      w.paused,
-    );
+    let (loaded, new_status, mtime) = load_script(&w.script_path, &state, &mouse_sink, w.paused);
     w.status = new_status;
     w.last_mtime = mtime;
     sync_snapshot(&snapshot, &state, &w.script_path, w.status.clone(), None);
@@ -1068,19 +922,14 @@ fn run_worker(
       }
     }
 
-    pump_worker_once(&mut worker, &state, &logs, &snapshot, Duration::from_millis(50));
+    pump_worker_once(&mut worker, &state, &snapshot, Duration::from_millis(50));
 
     if !worker.paused
       && let Some(active) = &script
     {
       for event in state.drain_events() {
         if let Err(err) = active.dispatch_event(&event) {
-          record_log(
-            &logs,
-            &snapshot,
-            LogKind::Error,
-            format!("Plugin event error: {err}"),
-          );
+          tracing::error!("Plugin event error: {err}");
         }
       }
     }
@@ -1089,7 +938,7 @@ fn run_worker(
       && let Some(finished) = script.take()
     {
       let _ = finished.shutdown();
-      worker.status = finish_script(finished, code, &state, &logs, &snapshot);
+      worker.status = finish_script(finished, code, &state);
       sync_snapshot(
         &snapshot,
         &state,

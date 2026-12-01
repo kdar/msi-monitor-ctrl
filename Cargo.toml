@@ -20,6 +20,7 @@ auto-launch = "0.6.0"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["std", "env-filter"] }
 tracing-appender = "0.2.5"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 directories = "6.0.0"
 enigo = "0.6.1"
 device_query = "4.0.1"

@@ -41,8 +41,9 @@ use crate::device::MonitorProbe;
 use crate::device::UsbDeviceSummary;
 use crate::device::commands;
 use crate::device::models;
-use crate::runtime::LogEntry;
-use crate::runtime::LogKind;
+use crate::logging;
+use crate::logging::LogEntry;
+use crate::logging::LogKind;
 use crate::runtime::RuntimeHandle;
 use crate::runtime::RuntimeSnapshot;
 use crate::runtime::ScriptStatus;
@@ -90,6 +91,7 @@ struct MonitorApp {
   runtime: RuntimeHandle,
   snapshot: RuntimeSnapshot,
   logs: Vec<LogEntry>,
+  log_revision: u64,
   monitors: Vec<MonitorProbe>,
   usb_devices: Vec<UsbDeviceSummary>,
   show_all_usb: bool,
@@ -118,7 +120,8 @@ impl MonitorApp {
     cx: &mut Context<Self>,
   ) -> Self {
     let snapshot = runtime.snapshot();
-    let logs = runtime.logs();
+    let logs = logging::entries();
+    let log_revision = logging::revision();
     let async_results = Arc::new(Mutex::new(AsyncResults {
       monitors: None,
       usb_devices: None,
@@ -182,6 +185,7 @@ impl MonitorApp {
       runtime,
       snapshot,
       logs,
+      log_revision,
       monitors: Vec::new(),
       usb_devices: Vec::new(),
       show_all_usb: false,
@@ -250,24 +254,25 @@ impl MonitorApp {
             return false;
           }
 
-          // 2. Sync runtime snapshot & logs
+          // 2. Sync runtime snapshot & unified tracing logs
           let next_snap = app.runtime.snapshot();
           let mut usb_changed = false;
           if next_snap.revision != app.snapshot.revision {
             usb_changed = next_snap.usb_revision != app.snapshot.usb_revision;
-            let prev_logs = app.logs.len();
-            let prev_last = app.logs.last().map(|e| (e.timestamp_secs, e.message.clone()));
             app.snapshot = next_snap;
-            app.logs = app.runtime.logs();
-            let logs_changed = app.logs.len() != prev_logs
-              || app.logs.last().map(|e| (e.timestamp_secs, e.message.clone())) != prev_last;
-            if logs_changed && app.log_auto_scroll {
-              app.pending_log_scroll = true;
-            }
             if usb_changed {
               // Debounce USB hub/device bursts (~750ms) during KVM switches so
               // OS HID drivers finish binding before we probe.
               probe_debounce_ticks = 3;
+            }
+            dirty = true;
+          }
+          let next_log_rev = logging::revision();
+          if next_log_rev != app.log_revision {
+            app.log_revision = next_log_rev;
+            app.logs = logging::entries();
+            if app.log_auto_scroll {
+              app.pending_log_scroll = true;
             }
             dirty = true;
           }
@@ -316,9 +321,7 @@ impl MonitorApp {
                 };
                 app.watch_history.insert(0, line.clone());
                 app.watch_history.truncate(12);
-                app
-                  .runtime
-                  .push_log(LogKind::Event, format!("OSD Watch: {line}"));
+                tracing::info!("OSD Watch: {line}");
                 dirty = true;
               }
             }
@@ -383,18 +386,14 @@ impl MonitorApp {
 
   fn send_input(&mut self, vid: u16, pid: u16, position: u8) {
     let results = Arc::clone(&self.async_results);
-    let runtime = self.runtime.clone();
     std::thread::spawn(move || {
       let msg = match device::MSIDevice::open(vid, pid).and_then(|mut d| d.set_input(position)) {
         Ok(()) => {
-          runtime.push_log(LogKind::Event, format!("Set monitor input -> {position}"));
+          tracing::info!("Set monitor input -> {position}");
           format!("Switched input to {position}")
         },
         Err(err) => {
-          runtime.push_log(
-            LogKind::Error,
-            format!("Failed to set input {position}: {err}"),
-          );
+          tracing::error!("Failed to set input {position}: {err}");
           format!("Input switch failed: {err}")
         },
       };
@@ -407,18 +406,14 @@ impl MonitorApp {
 
   fn send_kvm(&mut self, vid: u16, pid: u16, position: u8) {
     let results = Arc::clone(&self.async_results);
-    let runtime = self.runtime.clone();
     std::thread::spawn(move || {
       let msg = match device::MSIDevice::open(vid, pid).and_then(|mut d| d.set_kvm(position)) {
         Ok(()) => {
-          runtime.push_log(LogKind::Event, format!("Set monitor KVM -> {position}"));
+          tracing::info!("Set monitor KVM -> {position}");
           format!("Switched KVM to {position}")
         },
         Err(err) => {
-          runtime.push_log(
-            LogKind::Error,
-            format!("Failed to set KVM {position}: {err}"),
-          );
+          tracing::error!("Failed to set KVM {position}: {err}");
           format!("KVM switch failed: {err}")
         },
       };
@@ -437,11 +432,10 @@ impl MonitorApp {
     let vid = mon.vendor_id;
     let pid = mon.product_id;
     let results = Arc::clone(&self.async_results);
-    let runtime = self.runtime.clone();
     std::thread::spawn(move || {
       let text = match device::MSIDevice::open(vid, pid).and_then(|mut d| d.get_command(spec)) {
         Ok(val) => {
-          runtime.push_log(LogKind::Event, format!("Read {} = {val}", spec.name));
+          tracing::info!("Read {} = {val}", spec.name);
           val.to_string()
         },
         Err(err) => {
@@ -451,7 +445,7 @@ impl MonitorApp {
           } else {
             format!("err: {msg}")
           };
-          runtime.push_log(LogKind::Error, format!("Read {} failed: {msg}", spec.name));
+          tracing::error!("Read {} failed: {msg}", spec.name);
           short
         },
       };
@@ -459,11 +453,7 @@ impl MonitorApp {
     });
   }
 
-  fn open_script_in_editor(&mut self) {
-    let Some(path) = &self.prefs.script_path else {
-      self.status_banner = Some("Choose a script in Settings first.".into());
-      return;
-    };
+  fn open_path_externally(&mut self, path: &std::path::Path, label: &str) {
     #[cfg(target_os = "windows")]
     let res = {
       use std::os::windows::process::CommandExt;
@@ -479,8 +469,24 @@ impl MonitorApp {
     let res = Command::new("xdg-open").arg(path).spawn();
 
     if let Err(err) = res {
-      self.status_banner = Some(format!("Could not open editor: {err}"));
+      self.status_banner = Some(format!("Could not open {label}: {err}"));
     }
+  }
+
+  fn open_script_in_editor(&mut self) {
+    let Some(path) = self.prefs.script_path.clone() else {
+      self.status_banner = Some("Choose a script in Settings first.".into());
+      return;
+    };
+    self.open_path_externally(&path, "editor");
+  }
+
+  fn open_log_file(&mut self) {
+    let Some(path) = logging::log_file_path() else {
+      self.status_banner = Some("Could not locate app.log.".into());
+      return;
+    };
+    self.open_path_externally(&path, "log file");
   }
 
   fn browse_script(&mut self, cx: &mut Context<Self>) {
@@ -539,10 +545,7 @@ impl MonitorApp {
       self.status_banner = Some(format!("Could not export definitions.lua: {err}"));
     } else {
       self.status_banner = Some(format!("Exported {}", dest.display()));
-      self.runtime.push_log(
-        LogKind::Event,
-        format!("Exported LuaLS stubs to {}", dest.display()),
-      );
+      tracing::info!("Exported LuaLS stubs to {}", dest.display());
     }
   }
 
@@ -1688,6 +1691,16 @@ impl MonitorApp {
               })),
           )
           .child(
+            Button::new("logs-open-file")
+              .ghost()
+              .small()
+              .label("Open Log File")
+              .on_click(cx.listener(|this, _, _, cx| {
+                this.open_log_file();
+                cx.notify();
+              })),
+          )
+          .child(
             Button::new("logs-copy")
               .ghost()
               .small()
@@ -1702,7 +1715,14 @@ impl MonitorApp {
                     LogFilter::Script => entry.kind == LogKind::Script,
                     LogFilter::Errors => entry.kind == LogKind::Error,
                   })
-                  .map(|e| format!("[{}] {}", e.timestamp_secs, e.message))
+                  .map(|e| {
+                    let tag = match e.kind {
+                      LogKind::Error => "ERR",
+                      LogKind::Script => "SCRIPT",
+                      LogKind::Event => "EVT",
+                    };
+                    format!("[{}] [{tag}] {}", e.timestamp, e.message)
+                  })
                   .collect::<Vec<_>>()
                   .join("\n");
                 this.copy_text(all_text, "logs", cx);
@@ -1714,8 +1734,9 @@ impl MonitorApp {
               .small()
               .label("Clear")
               .on_click(cx.listener(|this, _, _, cx| {
-                this.runtime.clear_logs();
+                logging::clear();
                 this.logs.clear();
+                this.log_revision = logging::revision();
                 cx.notify();
               })),
           ),
@@ -1753,7 +1774,14 @@ impl MonitorApp {
         list = list.child(
           div()
             .flex()
+            .items_start()
             .gap_2()
+            .child(
+              div()
+                .flex_shrink_0()
+                .text_color(theme.muted_foreground)
+                .child(entry.timestamp.clone()),
+            )
             .child(
               div()
                 .flex_shrink_0()

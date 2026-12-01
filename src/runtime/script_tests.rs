@@ -18,7 +18,7 @@ fn execute_and_exit_work_from_lua_and_javascript_callbacks() {
   let wait_for = |condition: &dyn Fn() -> bool| {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !condition() {
-      assert!(Instant::now() < deadline, "{:?}", runtime.logs());
+      assert!(Instant::now() < deadline, "{:?}", crate::logging::entries());
       thread::sleep(Duration::from_millis(20));
     }
   };
@@ -71,8 +71,7 @@ fn execute_and_exit_work_from_lua_and_javascript_callbacks() {
     assert!(runtime.snapshot().hotkeys.is_empty());
     assert_eq!(runtime.snapshot().interval_count, 0);
     assert!(
-      !runtime
-        .logs()
+      !crate::logging::entries()
         .iter()
         .any(|entry| entry.message == "continued after exit")
     );

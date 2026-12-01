@@ -7,7 +7,6 @@ use std::io::IsTerminal;
 
 use clap::Parser;
 use clap::Subcommand;
-use directories::ProjectDirs;
 use display_info::DisplayInfo;
 use errors::StdError;
 use rfd::MessageButtons;
@@ -15,14 +14,11 @@ use rfd::MessageDialog;
 use rfd::MessageLevel;
 use tracing::Level;
 use tracing::event;
-use tracing::level_filters::LevelFilter;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 
 mod device;
 mod errors;
 mod gui;
+mod logging;
 mod mouse_hotkeys;
 mod runtime;
 mod scripting;
@@ -331,35 +327,8 @@ fn run() -> Result<(), Box<StdError>> {
   }
 }
 
-fn setup_logging() -> Result<(), Box<StdError>> {
-  let project_dirs = ProjectDirs::from("com", "kdar", env!("CARGO_CRATE_NAME"))
-    .ok_or("could not find project dir")?;
-  let config_dir = project_dirs.data_local_dir().to_path_buf();
-
-  let file_appender = tracing_appender::rolling::never(&config_dir, "app.log");
-
-  tracing_subscriber::registry()
-    .with(
-      tracing_subscriber::fmt::layer()
-        .with_writer(file_appender)
-        .with_file(true)
-        .with_line_number(true)
-        .with_ansi(false),
-    )
-    .with(tracing_subscriber::fmt::layer().pretty())
-    .with(
-      EnvFilter::builder()
-        .with_default_directive(LevelFilter::WARN.into())
-        .with_env_var(EnvFilter::DEFAULT_ENV)
-        .from_env_lossy(),
-    )
-    .init();
-
-  Ok(())
-}
-
 fn main() {
-  if let Err(err) = setup_logging() {
+  if let Err(err) = logging::setup() {
     if std::io::stdout().is_terminal() {
       event!(
         Level::ERROR,
