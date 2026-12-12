@@ -3,6 +3,8 @@
 This program allows you to switch KVM and input for MSI monitors without Gaming Intelligence.
 This is useful for switching to Linux or OSX where Gaming Intelligence is not supported.
 
+![MSI Monitor Ctrl](assets/screenshot.png)
+
 ## Desktop launcher
 
 On macOS or Linux, build and package the release executable from the repository root.
