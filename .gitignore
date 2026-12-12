@@ -2,3 +2,5 @@
 /*.lua
 mise.local.toml
 /.*
+!/.github/
+!/.gitignore

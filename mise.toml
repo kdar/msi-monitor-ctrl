@@ -1,0 +1,38 @@
+[tools]
+cargo-dist = "0.34.0"
+
+[tasks.build]
+description = "Build release binary"
+run = "cargo build --release --locked"
+
+[tasks.build-debug]
+description = "Build debug binary"
+run = "cargo build"
+
+[tasks.check]
+description = "Run cargo check on all targets"
+run = "cargo check --all-targets"
+
+[tasks.test]
+description = "Run test suite"
+run = "cargo test"
+
+[tasks.clippy]
+description = "Run clippy lints"
+run = "cargo clippy --all-targets"
+
+[tasks.fmt]
+description = "Check formatting"
+run = "cargo fmt --check"
+
+[tasks.dist-plan]
+description = "Preview cargo-dist release plan"
+run = "dist plan"
+
+[tasks.dist-build]
+description = "Build local release artifacts with cargo-dist"
+run = "dist build --artifacts=local"
+
+[tasks.dist-generate]
+description = "Regenerate cargo-dist CI workflow"
+run = "dist generate"
